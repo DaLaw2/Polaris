@@ -33,6 +33,23 @@ NVIDIA GPU only. The web interface is in Traditional Chinese.
 - **Model definitions.** A model is a TOML file. A definition can be uploaded
   in the web interface and built as a job at FP32 or FP16.
 
+## Screenshots
+
+Taken from a demo library of public domain and CC0 images and Blender
+Foundation open movie clips (CC BY), with the images pixelated. Sources and
+licenses are in [CREDITS.tsv](assets/screenshots/CREDITS.tsv).
+
+![Search](assets/screenshots/search.png)
+
+| | |
+|---|---|
+| ![Work detail](assets/screenshots/work-detail.png) | ![Similar works](assets/screenshots/similar.png) |
+| Work detail | Similar works |
+| ![Reader](assets/screenshots/reader.png) | ![Collections](assets/screenshots/scan-collections.png) |
+| Reader | Collections |
+| ![Model profile](assets/screenshots/model-profiles.png) | ![Tags](assets/screenshots/vocab-tags.png) |
+| Model profile | Tags |
+
 ## How data is stored
 
 Tables fall into two groups.
