@@ -194,15 +194,30 @@ onUnmounted(() => {
   window.removeEventListener('blur', stopGlide)
   glide = null
   watcher?.disconnect()
+  if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; gainNode = null }
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
 })
 
 const VOLUME = 'polaris:volume'
+let audioCtx = null
+let gainNode = null
 function videoVolume(e) {
   try {
     const v = JSON.parse(localStorage.getItem(VOLUME) || 'null')
     if (v) Object.assign(e.target, { volume: v.volume, muted: v.muted })
   } catch {}
+  const lufs = info.value?.loudness_lufs
+  const ref = info.value?.median_lufs
+  if (lufs != null && ref != null && lufs > -50 && !audioCtx) {
+    try {
+      audioCtx = new AudioContext()
+      const src = audioCtx.createMediaElementSource(e.target)
+      gainNode = audioCtx.createGain()
+      const db = Math.min(ref - lufs, 6)
+      gainNode.gain.value = Math.pow(10, db / 20)
+      src.connect(gainNode).connect(audioCtx.destination)
+    } catch {}
+  }
 }
 function saveVolume(e) {
   try {

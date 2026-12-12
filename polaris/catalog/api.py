@@ -568,8 +568,26 @@ async def work_pages(path: str = Query(...)):
     target = await _readable(path)
     if target.is_file():
         kind = "video" if target.suffix.lower() in VIDEO_EXTENSIONS else "image"
-        return {"kind": kind, "total": 1, "pages": [target.name],
-                "name": target.name}
+        result = {"kind": kind, "total": 1, "pages": [target.name],
+                  "name": target.name}
+        if kind == "video":
+            from polaris.shared.db import Store
+            store: Store = state.store
+            async with store.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT "
+                    "(SELECT m.value::float FROM measurements m "
+                    " JOIN work_paths p ON p.work_id = m.work_id "
+                    " WHERE p.path = $1 AND p.present AND m.kind = 'loudness_lufs' "
+                    " LIMIT 1) AS lufs, "
+                    "(SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY value::float) "
+                    " FROM measurements WHERE kind = 'loudness_lufs') AS median_lufs",
+                    path)
+            if row["lufs"] is not None:
+                result["loudness_lufs"] = row["lufs"]
+            if row["median_lufs"] is not None:
+                result["median_lufs"] = row["median_lufs"]
+        return result
 
     images = await asyncio.to_thread(collect_images, target)
     return {"kind": "images", "total": len(images), "name": target.name,

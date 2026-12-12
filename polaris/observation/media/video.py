@@ -220,6 +220,10 @@ def stream_video_work(
     measurements.append(Measurement("duration_s", duration))
     measurements.append(Measurement("frame_budget", n))
 
+    lufs = _measure_loudness(path)
+    if lufs is not None:
+        measurements.append(Measurement("loudness_lufs", lufs))
+
     def frames() -> "Iterator[Sample]":
         kept = 0
         with container:
@@ -296,6 +300,24 @@ def reload_frames(path: Path, samples: list):
             except Exception:
                 sample.skip_reason = "decode_error"
             yield sample
+
+
+def _measure_loudness(path: Path) -> float | None:
+    """EBU R128 integrated loudness in LUFS, via ffmpeg ebur128 filter."""
+    import re
+    import subprocess
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-vn", "-i", str(path),
+             "-af", "ebur128=peak=none", "-f", "null", "-"],
+            capture_output=True, timeout=120,
+        )
+        hits = re.findall(rb"I:\s+(-?\d+\.?\d*)\s+LUFS", r.stderr)
+        if hits:
+            return round(float(hits[-1]), 1)
+    except Exception:
+        pass
+    return None
 
 
 def _view(frame, max_size: int | None):

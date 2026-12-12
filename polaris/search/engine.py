@@ -434,16 +434,22 @@ class SearchEngine:
         if tags:
             if mode.upper() == "OR":
                 flat = [t for group in expanded for t in group]
+                like_pats = [f"%{t.replace('_', ' ')}%" for t in tags]
                 conditions.append(f"""
-                    EXISTS (SELECT 1 FROM effective_tags et
-                            WHERE et.work_id = w.id AND et.tag = ANY({_bind(flat)}::text[]))
+                    (EXISTS (SELECT 1 FROM effective_tags et
+                             WHERE et.work_id = w.id AND et.tag = ANY({_bind(flat)}::text[]))
+                     OR w.folder_name ILIKE ANY({_bind(like_pats)}::text[])
+                     OR w.title ILIKE ANY({_bind(like_pats)}::text[]))
                 """)
             else:
-                for group in expanded:
+                for tag, group in zip(tags, expanded):
+                    like = _bind(f"%{tag.replace('_', ' ')}%")
                     conditions.append(f"""
-                        EXISTS (SELECT 1 FROM effective_tags et
-                                WHERE et.work_id = w.id
-                                  AND et.tag = ANY({_bind(group)}::text[]))
+                        (EXISTS (SELECT 1 FROM effective_tags et
+                                 WHERE et.work_id = w.id
+                                   AND et.tag = ANY({_bind(group)}::text[]))
+                         OR w.folder_name ILIKE {like}
+                         OR w.title ILIKE {like})
                     """)
 
         for category, values in category_tags.items():
@@ -676,21 +682,20 @@ class SearchEngine:
             version = await profiles.embedding_version(conn)
             if version is None:
                 return {"results": [], "total": 0}
-            reference_id = None
             if reference_embedding is not None:
                 emb = np.array(reference_embedding, dtype=np.float32)
             elif reference_path:
                 found = await self._reference(conn, reference_path, version)
                 if found is None:
                     return {"results": [], "total": 0}
-                reference_id, emb = found
+                _, emb = found
             else:
                 return {"results": [], "total": 0}
 
             dim = len(emb)
             dim_cond = f"vector_dims(v.vec) = {dim}"
 
-            params: list = [emb, reference_id, collection, copies, version]
+            params: list = [emb, collection, copies, version]
 
             def _bind(value) -> str:
                 params.append(value)
@@ -700,14 +705,13 @@ class SearchEngine:
             extra_sql = (" AND " + " AND ".join(extra)) if extra else ""
 
             where = (f"{dim_cond}"
-                     f" AND w.id IS DISTINCT FROM $2"
-                     f" AND ($3::text[] IS NULL OR w.collection = ANY($3::text[]))"
-                     f" AND (NOT $4 OR {HAS_COPIES}){extra_sql}")
+                     f" AND ($2::text[] IS NULL OR w.collection = ANY($2::text[]))"
+                     f" AND (NOT $3 OR {HAS_COPIES}){extra_sql}")
 
             total = await conn.fetchval(f"""
                 SELECT COUNT(*) FROM works_effective w
                 JOIN derived.work_vectors v ON v.work_id = w.id
-                    AND v.model_version_id = $5
+                    AND v.model_version_id = $4
                 WHERE $1::vector IS NOT NULL AND {where}
             """, *params)
 
@@ -717,7 +721,7 @@ class SearchEngine:
                 SELECT w.*, (v.vec <=> $1::vector) AS distance
                 FROM works_effective w
                 JOIN derived.work_vectors v ON v.work_id = w.id
-                    AND v.model_version_id = $5
+                    AND v.model_version_id = $4
                 WHERE {where}
                 ORDER BY v.vec <=> $1::vector
                 LIMIT ${lp} OFFSET ${op}
