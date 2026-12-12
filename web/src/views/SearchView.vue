@@ -1,15 +1,18 @@
 <script setup>
-import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Reader from '../Reader.vue'
 import WorkDrawer from '../search/WorkDrawer.vue'
 import Pager from '../search/Pager.vue'
 import ProfileSidebar from '../search/ProfileSidebar.vue'
+import TagSearchBox from '../search/TagSearchBox.vue'
+import FacetPanel from '../search/FacetPanel.vue'
+import WorkCard from '../search/WorkCard.vue'
+import DupList from '../search/DupList.vue'
 import { api } from '../api'
 import '../search/search.css'
-import { SECTIONS, enums, VALUE_LABELS, NAMES, tagTranslations, enumLabel, loadEnums, resetLabels, tr, label, coverUrl, displaySeries, displayArtist, colorClass, ratingClass, topTags, formatDuration, formatBytes } from '../search/labels'
+import { SECTIONS, VERDICT_LABEL, enums, VALUE_LABELS, NAMES, tagTranslations, enumLabel, loadEnums, resetLabels, tr, formatBytes } from '../search/labels'
 import { useSearchUrl, readNear, same } from '../search/useSearchUrl'
-import { rank } from '../search/autocomplete'
 
 const route = useRoute()
 const router = useRouter()
@@ -54,7 +57,6 @@ const checkJobs = ref([])
 const checkRun = ref(null)
 const checkCounts = ref({})
 const checkFilter = ref('')
-const VERDICT_LABEL = { same: '相同', near: '相似', new: '新的', error: '出錯' }
 const discarding = ref('')
 const batch = ref(false)
 const picked = reactive(new Set())
@@ -68,6 +70,8 @@ const openError = ref('')
 const { f, buildParams, toQuery, fromQuery, workHref, readHref, similarHref, filterHref } = useSearchUrl({
   page, pageSize, similarRef, similarMode, view, checkJob, near, selectedWork, reading,
 })
+
+const links = { workHref, readHref, similarHref, filterHref }
 
 const SIDEBAR_KEY = 'polaris:sidebar'
 const sidebarOpen = ref(localStorage.getItem(SIDEBAR_KEY) === '1')
@@ -100,16 +104,7 @@ async function openOnDesktop(work) {
   catch (e) { openError.value = e.message }
 }
 
-const term = ref('')
-const showAC = ref(false)
-const acResults = ref([])
-const acIndex = ref(-1)
-const searchInputRef = ref(null)
-
-const collapsed = reactive({
-  artist: true, series: true,
-  copyright: true, character: true, general: true,
-})
+const searchBox = ref(null)
 
 const QUICK_ENUMS = computed(() =>
   enums.color_mode.map(c => ({ label: enumLabel(c), dim: 'color_mode', value: c.slug })))
@@ -160,10 +155,9 @@ function excludeFacet(key, value) {
   search(true)
 }
 
-function isFacetActive(key, value) {
-  if (key === 'general') return f.tags.includes(value)
-  const v = f[key]
-  return Array.isArray(v) ? v.includes(value) : v === value
+function setText(key, value) {
+  f[key] = value
+  search(true)
 }
 
 const activeChips = computed(() => {
@@ -406,17 +400,12 @@ function setView(v) {
   search(true)
 }
 
-const alive = r => (r.places || []).filter(p => p.exists).length
-
 async function revealPlace(p) {
   try { await api('/api/open', { method: 'POST', body: { path: p.path, reveal: true } }) }
   catch (e) { error.value = e.message }
 }
 
 const replaces = p => view.value === 'check' && p.copy
-
-const removable = (r, p) => p.exists && (view.value !== 'check'
-  || !p.copy || (r.verdict === 'near' && r.places[0].exists))
 
 const removeOne = (r, p) => replaces(p)
   ? api(`/api/check/items/${r.places[0].item_id}/replace`, { method: 'POST', body: { path: p.path, near: near.value } })
@@ -444,14 +433,9 @@ async function removePlace(r, p) {
   discarding.value = ''
 }
 
-const pickedIn = r => (r.places || []).filter(p => picked.has(p.path)).length
-const canPick = (r, p) => picked.has(p.path) || (removable(r, p) && (view.value === 'check'
-  ? pickedIn(r) === 0
-  : alive(r) - pickedIn(r) > 1))
-
-function togglePick(r, p) {
+function togglePick(p) {
   if (picked.has(p.path)) picked.delete(p.path)
-  else if (canPick(r, p)) picked.add(p.path)
+  else picked.add(p.path)
 }
 
 function endBatch() {
@@ -489,69 +473,10 @@ function goPage(n) {
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
-function onInput() {
-  const raw = term.value.trim().replace(/^-/, '').toLowerCase()
-  if (raw.length < 2) { showAC.value = false; return }
-  const scored = []
-  for (const item of vocabulary.value) {
-    const clean = item.tag.replace(/_/g, ' ')
-    const tier = rank(raw, item.tag, clean, item.zh)
-    if (tier === null) continue
-    scored.push({ tier, item, clean })
-  }
-  scored.sort((a, b) => a.tier - b.tier || b.item.works - a.item.works)
-  const seen = new Set()
-  const out = []
-  for (const { tier, item, clean } of scored) {
-    const key = item.key || item.tag
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push({ en: item.tag, zh: item.zh, clean, guess: tier === 8,
-               works: item.works, category: item.category })
-    if (out.length >= 12) break
-  }
-  acResults.value = out
-  acIndex.value = -1
-  showAC.value = acResults.value.length > 0
-}
-
-function commitTerm(value) {
-  const raw = (value ?? term.value).trim()
-  if (!raw) return
-  const negate = raw.startsWith('-')
-  const tag = negate ? raw.slice(1) : raw
-  if (!tag) return
+function addTerm(tag, negate) {
   const target = negate ? f.notTags : f.tags
   if (!target.includes(tag)) target.push(tag)
-  term.value = ''
-  showAC.value = false
   search(true)
-  nextTick(() => searchInputRef.value?.focus())
-}
-
-function onKeydown(e) {
-  if (e.key === 'Escape') { showAC.value = false; return }
-  if (!showAC.value) return
-  if (e.key === 'ArrowDown') {
-    e.preventDefault()
-    acIndex.value = Math.min(acIndex.value + 1, acResults.value.length - 1)
-  } else if (e.key === 'ArrowUp') {
-    e.preventDefault()
-    acIndex.value = Math.max(acIndex.value - 1, -1)
-  } else if (e.key === 'Tab') {
-    e.preventDefault()
-    if (acIndex.value >= 0) term.value = acResults.value[acIndex.value].en
-  }
-}
-
-function onEnter(e) {
-  const negate = term.value.trim().startsWith('-')
-  if (showAC.value && acIndex.value >= 0) {
-    e.preventDefault()
-    commitTerm((negate ? '-' : '') + acResults.value[acIndex.value].en)
-    return
-  }
-  commitTerm()
 }
 
 let detailSeq = 0
@@ -584,11 +509,6 @@ function filterBy(dim, value) {
   search(true)
 }
 
-function facetList(key) {
-  const rows = facets.value[key] || []
-  return collapsed[key] ? rows.slice(0, 8) : rows.slice(0, 40)
-}
-
 onMounted(async () => {
   await loadEnums()
   try {
@@ -615,7 +535,7 @@ onMounted(async () => {
   <div :class="['shell', 'search', { collapsed: !sidebarOpen }]">
     <ProfileSidebar />
 
-    <div class="app" @click="showAC = false" @contextmenu="e => e.target.closest('input, textarea, a') || e.preventDefault()">
+    <div class="app" @click="searchBox.close()" @contextmenu="e => e.target.closest('input, textarea, a') || e.preventDefault()">
     <header>
       <button class="sidebar-toggle" @click.stop="toggleSidebar" title="Profile 選單">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -628,38 +548,7 @@ onMounted(async () => {
         <span class="sub" v-if="stats">{{ stats.total_works }} 作品</span>
       </div>
 
-      <div class="searchbox" @click.stop>
-        <input
-          ref="searchInputRef"
-          v-model="term"
-          type="text"
-          placeholder="加入標籤篩選…（打 -tag 排除，Enter 送出）"
-          @input="onInput"
-          @keydown="onKeydown"
-          @keydown.enter="onEnter"
-          @focus="onInput"
-        />
-        <button class="go" @click="commitTerm()" :disabled="loading">
-          {{ loading ? '…' : '加入' }}
-        </button>
-        <div class="ac" v-if="showAC">
-          <div
-            v-for="(item, i) in acResults"
-            :key="item.en"
-            :class="['ac-row', { on: i === acIndex }]"
-            @click="commitTerm((term.trim().startsWith('-') ? '-' : '') + item.en)"
-            @mouseenter="acIndex = i"
-          >
-            <span class="ac-zh">{{ item.zh || item.clean }}</span>
-            <span class="ac-en">{{ item.clean }}</span>
-            <span class="ac-cat" v-if="item.guess">相近</span>
-            <span class="ac-cat" v-if="item.category !== 'general'">
-              {{ item.category === 'character' ? '角色' : item.category }}
-            </span>
-            <span class="ac-n">{{ item.works }}</span>
-          </div>
-        </div>
-      </div>
+      <TagSearchBox ref="searchBox" :vocabulary="vocabulary" :loading="loading" @add="addTerm" />
 
       <label class="mode-toggle viewswitch">
         <span :class="{ on: view === 'works' }" @click="setView('works')">作品</span>
@@ -714,40 +603,8 @@ onMounted(async () => {
     <div class="error" v-if="error">{{ error }}</div>
 
     <div class="layout">
-      <aside class="facets">
-        <div class="facet-note" v-if="similarRef">
-          相似度搜尋依向量距離排序，沒有分面統計。
-        </div>
-        <template v-else>
-          <section v-for="s in SECTIONS" :key="s.key" class="facet"
-                   v-show="s.kind === 'text' || (facets[s.key] || []).length">
-            <h3>
-              {{ s.label }}
-              <button v-if="(facets[s.key] || []).length > 8"
-                      class="more" @click="collapsed[s.key] = !collapsed[s.key]">
-                {{ collapsed[s.key] ? '更多' : '收合' }}
-              </button>
-            </h3>
-
-            <input v-if="s.kind === 'text'" class="facet-input"
-                   :placeholder="s.placeholder" :value="f[s.key]"
-                   @change="f[s.key] = $event.target.value; search(true)" />
-
-            <ul class="facet-values">
-              <li v-for="v in facetList(s.key)" :key="v.value"
-                  :class="{ on: isFacetActive(s.key, v.value) }">
-                <a class="fv" :href="filterHref(s.key === 'general' ? 'q' : s.key, v.value)"
-                   @click.prevent="toggleFacet(s.key, v.value)"
-                   @contextmenu.prevent="s.tagLike && excludeFacet(s.key, v.value)"
-                   :title="v.value">
-                  <span class="fv-label">{{ label(s.key, v.value) }}</span>
-                  <span class="fv-count">{{ v.count }}</span>
-                </a>
-              </li>
-            </ul>
-          </section>
-        </template>
-      </aside>
+      <FacetPanel :facets="facets" :f="f" :similar="!!similarRef" :links="links"
+                  @toggle="toggleFacet" @exclude="excludeFacet" @set-text="setText" />
 
       <main>
         <div class="resbar">
@@ -773,139 +630,20 @@ onMounted(async () => {
           </button>
         </div>
 
-        <div class="batchbar" v-if="view !== 'works' && results.length">
-          <button class="mini" v-if="!batch" @click="batch = true">批次選擇</button>
-          <template v-else>
-            <span>已選 {{ pickedPairs.length }} 份（{{ formatBytes(pickedBytes) }}），每件至少保留一份</span>
-            <button class="btn del" :disabled="!pickedPairs.length || !!discarding"
-                    @click="removePicked">
-              {{ discarding ? `刪除中 ${discarding}` : '刪除' }}
-            </button>
-            <button class="btn" :disabled="!!discarding" @click="endBatch">取消</button>
-          </template>
-        </div>
-
         <div class="grid" v-if="results.length && view === 'works'">
-          <a v-for="r in results" :key="r.work.folder_path" class="card"
-             :href="workHref(r.work)" @click.prevent="showDetail(r.work)">
-            <div class="cover">
-              <img :src="coverUrl(r.work)" loading="lazy" />
-              <div class="hover">
-                <a class="lead" :href="readHref(r.work)" @click.prevent.stop="read(r.work)">觀看</a>
-                <a :href="similarHref(r.work)" @click.prevent.stop="findSimilar(r.work)">類似</a>
-                <button @click.prevent.stop="useAsBase(r.work)">基準</button>
-              </div>
-              <span class="pages" v-if="r.work.has_video && r.work.duration_s">{{ formatDuration(r.work.duration_s) }}</span>
-              <span class="pages" v-else-if="r.work.total_images">{{ r.work.total_images }}P</span>
-              <span class="score" v-if="f.sort === 'relevance' && r.score">
-                {{ (r.score * 100).toFixed(0) }}
-              </span>
-            </div>
-            <div class="body">
-              <div class="title" :title="r.work.title || r.work.folder_name">
-                {{ r.work.title || r.work.folder_name }}
-              </div>
-              <div class="meta">
-                <a v-if="r.work.artist" class="link"
-                   :href="filterHref('artist', r.work.artist)"
-                   @click.prevent.stop="filterBy('artist', r.work.artist)">{{ displayArtist(r.work) }}</a>
-                <a v-if="r.work.series" class="link dim"
-                   :href="filterHref('series', r.work.series)"
-                   @click.prevent.stop="filterBy('series', r.work.series)">{{ displaySeries(r.work) }}</a>
-              </div>
-              <div class="badges">
-                <span v-if="r.work.color_mode"
-                      :class="['badge', colorClass(r.work.color_mode)]">
-                  {{ VALUE_LABELS[r.work.color_mode] || r.work.color_mode }}
-                </span>
-                <span v-if="r.work.rating"
-                      :class="['badge', ratingClass(r.work.rating)]">
-                  {{ VALUE_LABELS[r.work.rating] || r.work.rating }}
-                </span>
-                <span class="badge badge-lang" v-if="r.work.language">{{ r.work.language }}</span>
-              </div>
-              <div class="tags">
-                <span v-for="tag in topTags(r.work.general_tags)" :key="tag" class="tag"
-                      :title="tag">{{ tr(tag) }}</span>
-              </div>
-            </div>
-          </a>
+          <WorkCard v-for="r in results" :key="r.work.folder_path" :r="r"
+                    :relevance="f.sort === 'relevance'" :links="links"
+                    @detail="showDetail" @read="read" @find-similar="findSimilar"
+                    @use-as-base="useAsBase" @filter="filterBy" />
         </div>
 
-        <div class="duprows" v-else-if="results.length">
-          <article v-for="r in results" :key="r.work.folder_path" class="duprow">
-            <div class="dupinfo" @click="view === 'check' ? read(r.work) : showDetail(r.work)">
-              <div class="title" :title="r.work.title || r.work.folder_name">
-                {{ r.work.title || r.work.folder_name }}
-              </div>
-              <div class="meta">
-                <button v-if="r.work.artist" class="link"
-                        @click.stop="filterBy('artist', r.work.artist)">{{ displayArtist(r.work) }}</button>
-                <button v-if="r.work.series" class="link dim"
-                        @click.stop="filterBy('series', r.work.series)">{{ displaySeries(r.work) }}</button>
-              </div>
-              <div class="badges">
-                <span class="badge" v-if="r.verdict">
-                  {{ VERDICT_LABEL[r.verdict] }}<template v-if="r.score"> {{ (r.score * 100).toFixed(0) }}</template>
-                </span>
-                <span class="badge" v-if="similarRef && r.score">相似 {{ (r.score * 100).toFixed(0) }}</span>
-                <span class="badge" v-if="r.work.has_video && r.work.duration_s">{{ formatDuration(r.work.duration_s) }}</span>
-                <span class="badge" v-else-if="r.work.total_images">{{ r.work.total_images }}P</span>
-                <span v-if="r.work.color_mode"
-                      :class="['badge', colorClass(r.work.color_mode)]">
-                  {{ VALUE_LABELS[r.work.color_mode] || r.work.color_mode }}
-                </span>
-                <span v-if="r.work.rating"
-                      :class="['badge', ratingClass(r.work.rating)]">
-                  {{ VALUE_LABELS[r.work.rating] || r.work.rating }}
-                </span>
-                <span class="badge badge-lang" v-if="r.work.language">{{ r.work.language }}</span>
-              </div>
-              <div class="tags">
-                <span v-for="tag in topTags(r.work.general_tags)" :key="tag" class="tag"
-                      :title="tag">{{ tr(tag) }}</span>
-              </div>
-              <div class="dupacts">
-                <button class="mini" @click.stop="read(r.work)">觀看</button>
-                <button class="mini" @click.stop="findSimilar(r.work)">類似</button>
-                <button class="mini" @click.stop="useAsBase(r.work)">基準</button>
-              </div>
-            </div>
-
-            <div class="dupplaces">
-              <div v-for="p in r.places" :key="p.path"
-                   :class="['dupplace', { copy: p.copy, gone: !p.exists, picked: picked.has(p.path) }]">
-                <div class="dupcover"
-                     @click="batch ? togglePick(r, p) : (p.exists && read({ ...r.work, folder_path: p.path }))">
-                  <img v-if="p.exists" :src="coverUrl({ folder_path: p.path }, 360)" loading="lazy" alt="" />
-                  <span v-else>已不在磁碟上</span>
-                </div>
-                <div class="dupmeta">
-                  <label v-if="batch" class="duppick">
-                    <input type="checkbox" :checked="picked.has(p.path)"
-                           :disabled="!canPick(r, p) || !!discarding" @change="togglePick(r, p)" />
-                    選取
-                  </label>
-                  <span :class="['duptag', p.copy ? 'copy' : 'main']">
-                    {{ view === 'check' ? (p.copy ? '庫裡已有' : '這一份') : p.score != null ? '相似作品' : (p.copy ? '複本' : '主要') }}
-                  </span>
-                  <span>{{ p.collection }}</span>
-                  <span v-if="p.score">相似 {{ (p.score * 100).toFixed(0) }}</span>
-                  <span>{{ formatBytes(p.bytes) }}</span>
-                </div>
-                <div class="loc">{{ p.path }}</div>
-                <div class="dupacts">
-                  <button class="mini" :disabled="!p.exists" @click="revealPlace(p)">在檔案總管中顯示</button>
-                  <button class="mini del" v-if="!batch && (view !== 'check' || !p.copy || r.verdict === 'near')"
-                          :disabled="!removable(r, p) || (view === 'copies' && alive(r) < 2) || !!discarding"
-                          @click="removePlace(r, p)">
-                    {{ discarding === p.path ? '刪除中…' : '刪除這份' }}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </article>
-        </div>
+        <DupList v-else-if="results.length" :results="results" :view="view" :similar="!!similarRef"
+                 :batch="batch" :picked="picked" :discarding="discarding"
+                 :picked-count="pickedPairs.length" :picked-bytes="pickedBytes"
+                 @detail="showDetail" @read="read" @find-similar="findSimilar"
+                 @use-as-base="useAsBase" @filter="filterBy"
+                 @pick="togglePick" @remove="removePlace" @reveal="revealPlace"
+                 @start-batch="batch = true" @remove-picked="removePicked" @end-batch="endBatch" />
 
         <div class="empty" v-else-if="!loading">
           <p>沒有符合的作品。</p>

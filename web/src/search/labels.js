@@ -30,6 +30,8 @@ const FALLBACK_ENUMS = {
   ],
 }
 
+export const VERDICT_LABEL = { same: '相同', near: '相似', new: '新的', error: '出錯' }
+
 export const enums = reactive({ rating: [], color_mode: [], work_type: [] })
 
 export const VALUE_LABELS = reactive({})
