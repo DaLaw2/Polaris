@@ -3,6 +3,7 @@ import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from
 import { useRoute, useRouter } from 'vue-router'
 import Reader from '../Reader.vue'
 import { api } from '../api'
+import '../search/search.css'
 
 const route = useRoute()
 const router = useRouter()
@@ -978,7 +979,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div :class="['shell', { collapsed: !sidebarOpen }]">
+  <div :class="['shell', 'search', { collapsed: !sidebarOpen }]">
     <nav class="sidenav">
       <h2>Polaris</h2>
       <div class="nav-section">Profile</div>
@@ -1473,99 +1474,3 @@ onMounted(async () => {
   </div>
 </template>
 
-<style>
-.shell { display: flex; min-height: 100vh; }
-.sidenav {
-  width: 200px; flex-shrink: 0;
-  background: var(--side); border-right: 1px solid var(--border);
-  padding: 1rem 0; display: flex; flex-direction: column; gap: 0.3rem;
-  position: sticky; top: 0; height: 100vh;
-  overflow: hidden; white-space: nowrap;
-  transition: width var(--t-slow), padding var(--t-slow), opacity var(--t-base), border-color var(--t-base);
-}
-.collapsed .sidenav { width: 0; padding: 0; opacity: 0; pointer-events: none; border-color: transparent; }
-.shell > .app { flex: 1; min-width: 0; }
-.sidenav h2 { font-size: 1.1rem; font-weight: 700; padding: 0.5rem 1rem 1rem; }
-.nav-section {
-  font-size: 0.7rem; font-weight: 600; letter-spacing: 0.08em;
-  color: var(--text2); text-transform: uppercase; padding: 0.8rem 1rem 0.3rem;
-}
-.nav-bottom { margin-top: auto; }
-.nav-item {
-  display: flex; align-items: center; gap: 0.6rem;
-  padding: 0.5rem 1rem; font-size: 0.88rem; color: var(--text2);
-  border-left: 3px solid transparent; transition: all var(--t-fast);
-  text-decoration: none;
-}
-.nav-item:hover { color: var(--text); background: rgba(255,255,255,.03); }
-.nav-item.active { color: var(--accent2); border-left-color: var(--accent); background: var(--accent-soft); }
-.nav-dot {
-  width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
-  background: var(--accent);
-}
-.sidebar-toggle {
-  display: flex; align-items: center; justify-content: center;
-  width: 28px; height: 28px; border-radius: var(--r-md); flex-shrink: 0;
-  color: var(--text2); transition: all var(--t-fast);
-}
-.sidebar-toggle:hover { background: var(--surface2); color: var(--text); }
-.sidebar-toggle svg { width: 18px; height: 18px; }
-a.card,
-a.fv,
-.cover .hover a,
-.body .meta a { text-decoration: none; color: inherit; }
-.body .meta a.link { color: var(--accent2); }
-.body .meta a.link.dim { color: var(--text2); }
-.body .meta a.link:hover { text-decoration: underline; }
-.cover .hover a {
-  flex: 1; font-size: 0.72rem; padding: 0.25rem;
-  background: rgba(255,255,255,0.12); border-radius: 5px; text-align: center;
-}
-.cover .hover a:hover { background: var(--accent-fill); color: var(--on-accent); }
-.cover .hover a.lead { background: var(--accent-fill); color: var(--on-accent); font-weight: 600; }
-.viewswitch { flex-shrink: 0; }
-.nearbox { display: flex; align-items: center; gap: 0.35rem; flex-shrink: 0; font-size: 0.78rem; color: var(--text2); }
-.nearbox input { width: 4.8rem; padding: 0.28rem 0.4rem; }
-.duprows { display: flex; flex-direction: column; }
-.duprow {
-  display: grid; grid-template-columns: 17rem minmax(0, 1fr); gap: 1.2rem;
-  padding: 1rem 0; border-top: 1px solid var(--border);
-}
-.duprow:first-child { border-top: 0; padding-top: 0; }
-.dupinfo { display: flex; flex-direction: column; gap: 0.35rem; min-width: 0; cursor: pointer; }
-.dupinfo:hover .title { color: var(--accent2); }
-.dupacts { display: flex; gap: 0.3rem; flex-wrap: wrap; }
-.dupplaces {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 0.9rem;
-}
-.dupplace { display: flex; flex-direction: column; gap: 0.35rem; min-width: 0; }
-.dupplace.gone { opacity: 0.5; }
-.dupcover {
-  height: 11rem; background: var(--surface2); border: 1px solid var(--border);
-  border-radius: 8px; overflow: hidden; cursor: pointer;
-  display: flex; align-items: center; justify-content: center;
-  font-size: 0.78rem; color: var(--text2);
-}
-.dupplace.copy .dupcover { border-color: var(--orange); }
-.dupcover:hover { border-color: var(--accent); }
-.dupcover img { width: 100%; height: 100%; object-fit: contain; display: block; }
-.dupmeta { display: flex; align-items: center; gap: 0.6rem; font-size: 0.76rem; color: var(--text2); }
-.duptag {
-  font-size: 0.7rem; padding: 0.05rem 0.45rem; border-radius: 4px;
-  border: 1px solid var(--border);
-}
-.duptag.main { border-color: var(--green); color: var(--green); }
-.duptag.copy { border-color: var(--orange); color: var(--orange); }
-.mini.del:hover:enabled { color: var(--red); }
-.batchbar {
-  position: sticky; top: 4.2rem; z-index: 25; background: var(--bg);
-  display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
-  padding: 0.5rem 0; margin-bottom: 0.6rem; border-bottom: 1px solid var(--border);
-  font-size: 0.82rem; color: var(--text2);
-}
-.batchbar .btn.del:enabled { border-color: var(--red); color: var(--red); }
-.duppick { display: flex; align-items: center; gap: 0.25rem; cursor: pointer; color: var(--text); }
-.dupplace.picked .dupcover { border-color: var(--red); box-shadow: 0 0 0 1px var(--red); }
-.dupplace.picked .dupcover img { opacity: 0.5; }
-@media (max-width: 1000px) { .duprow { grid-template-columns: 1fr; } }
-</style>
