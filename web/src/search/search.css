@@ -150,12 +150,13 @@
   opacity: 0; transition: opacity 0.15s;
 }
 .search .card:hover .hover { opacity: 1; }
-.search .cover .hover button {
-  flex: 1; font-size: 0.72rem; padding: 0.25rem;
+.search .cover .hover a, .search .cover .hover button {
+  flex: 1; font-size: 0.72rem; padding: 0.25rem; text-align: center;
   background: rgba(255,255,255,0.12); border-radius: 5px;
+  color: inherit; text-decoration: none;
 }
-.search .cover .hover button:hover { background: var(--accent-fill); color: var(--on-accent); }
-.search .cover .hover button.lead {
+.search .cover .hover a:hover, .search .cover .hover button:hover { background: var(--accent-fill); color: var(--on-accent); }
+.search .cover .hover .lead {
   background: var(--accent-fill); color: var(--on-accent); font-weight: 600;
 }
 .search .body { padding: 0.55rem 0.1rem 0; display: flex; flex-direction: column; gap: 0.3rem; }
@@ -165,7 +166,7 @@
   overflow: hidden;
 }
 .search .meta { display: flex; flex-wrap: wrap; gap: 0.4rem; font-size: 0.74rem; }
-.search .link { color: var(--accent2); text-align: left; }
+.search .link { color: var(--accent2); text-align: left; text-decoration: none; }
 .search .link:hover { text-decoration: underline; }
 .search .link.dim { color: var(--text2); }
 .search .badge.dim { opacity: 0.55; font-style: italic; }
@@ -290,18 +291,7 @@
 .search .sidebar-toggle:hover { background: var(--surface2); color: var(--text); }
 .search .sidebar-toggle svg { width: 18px; height: 18px; }
 .search a.card,
-.search a.fv,
-.search .cover .hover a,
-.search .body .meta a { text-decoration: none; color: inherit; }
-.search .body .meta a.link { color: var(--accent2); }
-.search .body .meta a.link.dim { color: var(--text2); }
-.search .body .meta a.link:hover { text-decoration: underline; }
-.search .cover .hover a {
-  flex: 1; font-size: 0.72rem; padding: 0.25rem;
-  background: rgba(255,255,255,0.12); border-radius: 5px; text-align: center;
-}
-.search .cover .hover a:hover { background: var(--accent-fill); color: var(--on-accent); }
-.search .cover .hover a.lead { background: var(--accent-fill); color: var(--on-accent); font-weight: 600; }
+.search a.fv { text-decoration: none; color: inherit; }
 .search .viewswitch { flex-shrink: 0; }
 .search .nearbox { display: flex; align-items: center; gap: 0.35rem; flex-shrink: 0; font-size: 0.78rem; color: var(--text2); }
 .search .nearbox input { width: 4.8rem; padding: 0.28rem 0.4rem; }
