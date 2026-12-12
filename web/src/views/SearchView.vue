@@ -84,6 +84,56 @@ const editFieldValue = ref('')
 const reading = ref(null)
 const openError = ref('')
 
+const SIDEBAR_KEY = 'polaris:sidebar'
+const sidebarOpen = ref(localStorage.getItem(SIDEBAR_KEY) === '1')
+const profiles = ref([])
+function toggleSidebar() {
+  sidebarOpen.value = !sidebarOpen.value
+  try { localStorage.setItem(SIDEBAR_KEY, sidebarOpen.value ? '1' : '0') } catch {}
+}
+async function loadProfiles() {
+  try { profiles.value = await (await fetch('/api/model-profiles')).json() } catch {}
+}
+
+function hrefFor(query) {
+  const p = new URLSearchParams(query)
+  return '/search?' + p.toString()
+}
+function workHref(work) {
+  const q = { ...toQuery(), work: work.folder_path }
+  delete q.read
+  return hrefFor(q)
+}
+function readHref(work) {
+  const q = { ...toQuery(), read: work.folder_path }
+  return hrefFor(q)
+}
+function similarHref(work) {
+  const base = toQuery()
+  return hrefFor({ ...base, similar: work.folder_path, simMode: 'similar' })
+}
+function filterHref(dim, value) {
+  const q = toQuery()
+  if (dim === 'artist' || dim === 'series') q[dim] = value
+  else {
+    const cur = q[dim] ? q[dim].split(',') : []
+    if (!cur.includes(value)) cur.push(value)
+    q[dim] = cur.join(',')
+  }
+  delete q.page
+  return hrefFor(q)
+}
+
+function onGlobalKey(e) {
+  if (e.target.closest('input, textarea, select')) return
+  if (e.key === 'r' || e.key === 'R') {
+    e.preventDefault()
+    if (view.value === 'works' && !similarRef.value && total.value) pickRandom()
+  }
+}
+onMounted(() => window.addEventListener('keydown', onGlobalKey))
+onUnmounted(() => window.removeEventListener('keydown', onGlobalKey))
+
 function read(work) {
   reading.value = { path: work.folder_path, title: work.title || work.folder_name }
   syncUrl()
@@ -905,6 +955,7 @@ function facetList(key) {
 }
 
 onMounted(async () => {
+  loadProfiles()
   await loadEnums()
   try {
     const [s, t, v] = await Promise.all([
@@ -927,8 +978,27 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="app" @click="showAC = false" @contextmenu="e => e.target.closest('input, textarea') || e.preventDefault()">
+  <div :class="['shell', { collapsed: !sidebarOpen }]">
+    <nav class="sidenav">
+      <h2>Polaris</h2>
+      <div class="nav-section">Profile</div>
+      <button v-for="p in profiles" :key="p.id"
+              :class="['nav-item', { active: p.active }]">
+        <span class="nav-dot"></span>
+        {{ p.name }}
+      </button>
+      <div class="nav-section nav-bottom">系統</div>
+      <RouterLink to="/" class="nav-item">管理</RouterLink>
+    </nav>
+
+    <div class="app" @click="showAC = false" @contextmenu="e => e.target.closest('input, textarea, a') || e.preventDefault()">
     <header>
+      <button class="sidebar-toggle" @click.stop="toggleSidebar" title="Profile 選單">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="18" height="18" rx="2"/>
+          <line x1="9" y1="3" x2="9" y2="21"/>
+        </svg>
+      </button>
       <div class="brand">
         <h1>Polaris</h1>
         <span class="sub" v-if="stats">{{ stats.total_works }} 作品</span>
@@ -989,9 +1059,8 @@ onMounted(async () => {
           <option value="title">標題</option>
           <option value="pages">頁數</option>
         </select>
-        <button v-if="view === 'works' && !similarRef" class="select" :disabled="!total"
+        <button v-if="view === 'works' && !similarRef" class="btn primary" :disabled="!total"
                 title="從目前的結果中隨機挑一部" @click="pickRandom">隨機</button>
-        <RouterLink to="/" class="go">管理</RouterLink>
       </div>
     </header>
 
@@ -1043,12 +1112,13 @@ onMounted(async () => {
             <ul class="facet-values">
               <li v-for="v in facetList(s.key)" :key="v.value"
                   :class="{ on: isFacetActive(s.key, v.value) }">
-                <button class="fv" @click="toggleFacet(s.key, v.value)" :title="v.value">
+                <a class="fv" :href="filterHref(s.key === 'general' ? 'q' : s.key, v.value)"
+                   @click.prevent="toggleFacet(s.key, v.value)"
+                   @contextmenu.prevent="s.tagLike && excludeFacet(s.key, v.value)"
+                   :title="v.value">
                   <span class="fv-label">{{ label(s.key, v.value) }}</span>
                   <span class="fv-count">{{ v.count }}</span>
-                </button>
-                <button v-if="s.tagLike" class="fv-not" title="排除"
-                        @click="excludeFacet(s.key, v.value)">−</button>
+                </a>
               </li>
             </ul>
           </section>
@@ -1092,14 +1162,14 @@ onMounted(async () => {
         </div>
 
         <div class="grid" v-if="results.length && view === 'works'">
-          <article v-for="r in results" :key="r.work.folder_path" class="card"
-                   @click="showDetail(r.work)">
+          <a v-for="r in results" :key="r.work.folder_path" class="card"
+             :href="workHref(r.work)" @click.prevent="showDetail(r.work)">
             <div class="cover">
               <img :src="coverUrl(r.work)" loading="lazy" />
               <div class="hover">
-                <button class="lead" @click.stop="read(r.work)">觀看</button>
-                <button @click.stop="findSimilar(r.work)">類似</button>
-                <button @click.stop="useAsBase(r.work)">基準</button>
+                <a class="lead" :href="readHref(r.work)" @click.prevent.stop="read(r.work)">觀看</a>
+                <a :href="similarHref(r.work)" @click.prevent.stop="findSimilar(r.work)">類似</a>
+                <button @click.prevent.stop="useAsBase(r.work)">基準</button>
               </div>
               <span class="pages" v-if="r.work.has_video && r.work.duration_s">{{ formatDuration(r.work.duration_s) }}</span>
               <span class="pages" v-else-if="r.work.total_images">{{ r.work.total_images }}P</span>
@@ -1112,10 +1182,12 @@ onMounted(async () => {
                 {{ r.work.title || r.work.folder_name }}
               </div>
               <div class="meta">
-                <button v-if="r.work.artist" class="link"
-                        @click.stop="filterBy('artist', r.work.artist)">{{ displayArtist(r.work) }}</button>
-                <button v-if="r.work.series" class="link dim"
-                        @click.stop="filterBy('series', r.work.series)">{{ displaySeries(r.work) }}</button>
+                <a v-if="r.work.artist" class="link"
+                   :href="filterHref('artist', r.work.artist)"
+                   @click.prevent.stop="filterBy('artist', r.work.artist)">{{ displayArtist(r.work) }}</a>
+                <a v-if="r.work.series" class="link dim"
+                   :href="filterHref('series', r.work.series)"
+                   @click.prevent.stop="filterBy('series', r.work.series)">{{ displaySeries(r.work) }}</a>
               </div>
               <div class="badges">
                 <span v-if="r.work.color_mode"
@@ -1133,7 +1205,7 @@ onMounted(async () => {
                       :title="tag">{{ tr(tag) }}</span>
               </div>
             </div>
-          </article>
+          </a>
         </div>
 
         <div class="duprows" v-else-if="results.length">
@@ -1398,9 +1470,59 @@ onMounted(async () => {
     <Reader v-if="reading" :path="reading.path" :title="reading.title"
             @close="closeReader" />
   </div>
+  </div>
 </template>
 
 <style>
+.shell { display: flex; min-height: 100vh; }
+.sidenav {
+  width: 200px; flex-shrink: 0;
+  background: var(--side); border-right: 1px solid var(--border);
+  padding: 1rem 0; display: flex; flex-direction: column; gap: 0.3rem;
+  position: sticky; top: 0; height: 100vh;
+  overflow: hidden; white-space: nowrap;
+  transition: width var(--t-slow), padding var(--t-slow), opacity var(--t-base), border-color var(--t-base);
+}
+.collapsed .sidenav { width: 0; padding: 0; opacity: 0; pointer-events: none; border-color: transparent; }
+.shell > .app { flex: 1; min-width: 0; }
+.sidenav h2 { font-size: 1.1rem; font-weight: 700; padding: 0.5rem 1rem 1rem; }
+.nav-section {
+  font-size: 0.7rem; font-weight: 600; letter-spacing: 0.08em;
+  color: var(--text2); text-transform: uppercase; padding: 0.8rem 1rem 0.3rem;
+}
+.nav-bottom { margin-top: auto; }
+.nav-item {
+  display: flex; align-items: center; gap: 0.6rem;
+  padding: 0.5rem 1rem; font-size: 0.88rem; color: var(--text2);
+  border-left: 3px solid transparent; transition: all var(--t-fast);
+  text-decoration: none;
+}
+.nav-item:hover { color: var(--text); background: rgba(255,255,255,.03); }
+.nav-item.active { color: var(--accent2); border-left-color: var(--accent); background: var(--accent-soft); }
+.nav-dot {
+  width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+  background: var(--accent);
+}
+.sidebar-toggle {
+  display: flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; border-radius: var(--r-md); flex-shrink: 0;
+  color: var(--text2); transition: all var(--t-fast);
+}
+.sidebar-toggle:hover { background: var(--surface2); color: var(--text); }
+.sidebar-toggle svg { width: 18px; height: 18px; }
+a.card,
+a.fv,
+.cover .hover a,
+.body .meta a { text-decoration: none; color: inherit; }
+.body .meta a.link { color: var(--accent2); }
+.body .meta a.link.dim { color: var(--text2); }
+.body .meta a.link:hover { text-decoration: underline; }
+.cover .hover a {
+  flex: 1; font-size: 0.72rem; padding: 0.25rem;
+  background: rgba(255,255,255,0.12); border-radius: 5px; text-align: center;
+}
+.cover .hover a:hover { background: var(--accent-fill); color: var(--on-accent); }
+.cover .hover a.lead { background: var(--accent-fill); color: var(--on-accent); font-weight: 600; }
 .viewswitch { flex-shrink: 0; }
 .nearbox { display: flex; align-items: center; gap: 0.35rem; flex-shrink: 0; font-size: 0.78rem; color: var(--text2); }
 .nearbox input { width: 4.8rem; padding: 0.28rem 0.4rem; }
