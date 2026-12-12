@@ -4,26 +4,13 @@ import { useRoute, useRouter } from 'vue-router'
 import Reader from '../Reader.vue'
 import { api } from '../api'
 import '../search/search.css'
+import { SECTIONS, enums, VALUE_LABELS, NAMES, tagTranslations, enumLabel, loadEnums, resetLabels, tr, label, coverUrl, displaySeries, displayArtist, colorClass, ratingClass, topTags, formatDuration, formatBytes } from '../search/labels'
+import { useSearchUrl, readNear, same } from '../search/useSearchUrl'
+import { rank } from '../search/autocomplete'
 
 const route = useRoute()
 const router = useRouter()
-
-const f = reactive({
-  tags: [],
-  notTags: [],
-  artist: '',
-  series: '',
-  title: '',
-  character: [],
-  copyright: [],
-  language: [],
-  color_mode: [],
-  rating: [],
-  work_type: [],
-  mode: 'AND',
-  sort: 'newest',
-  collection: [],
-})
+resetLabels()
 
 const PAGE_SIZES = [50, 100, 150, 200]
 const SIZE_KEY = 'polaris:pagesize'
@@ -40,7 +27,6 @@ const facets = ref({})
 const loading = ref(false)
 const error = ref('')
 const stats = ref(null)
-const tagTranslations = ref({})
 const vocabulary = ref([])
 
 const similarRef = ref('')
@@ -48,10 +34,6 @@ const similarMode = ref('similar')
 
 const view = ref('works')
 const NEAR_KEY = 'polaris:near'
-const readNear = v => {
-  const x = Number(v)
-  return x >= 0.5 && x <= 1 ? x : null
-}
 let savedNear = null
 try { savedNear = readNear(localStorage.getItem(NEAR_KEY)) } catch {}
 const near = ref(savedNear ?? 0.97)
@@ -85,6 +67,10 @@ const editFieldValue = ref('')
 const reading = ref(null)
 const openError = ref('')
 
+const { f, buildParams, toQuery, fromQuery, workHref, readHref, similarHref, filterHref } = useSearchUrl({
+  page, pageSize, similarRef, similarMode, view, checkJob, near, selectedWork, reading,
+})
+
 const SIDEBAR_KEY = 'polaris:sidebar'
 const sidebarOpen = ref(localStorage.getItem(SIDEBAR_KEY) === '1')
 const profiles = ref([])
@@ -94,35 +80,6 @@ function toggleSidebar() {
 }
 async function loadProfiles() {
   try { profiles.value = await (await fetch('/api/model-profiles')).json() } catch {}
-}
-
-function hrefFor(query) {
-  const p = new URLSearchParams(query)
-  return '/search?' + p.toString()
-}
-function workHref(work) {
-  const q = { ...toQuery(), work: work.folder_path }
-  delete q.read
-  return hrefFor(q)
-}
-function readHref(work) {
-  const q = { ...toQuery(), read: work.folder_path }
-  return hrefFor(q)
-}
-function similarHref(work) {
-  const base = toQuery()
-  return hrefFor({ ...base, similar: work.folder_path, simMode: 'similar' })
-}
-function filterHref(dim, value) {
-  const q = toQuery()
-  if (dim === 'artist' || dim === 'series') q[dim] = value
-  else {
-    const cur = q[dim] ? q[dim].split(',') : []
-    if (!cur.includes(value)) cur.push(value)
-    q[dim] = cur.join(',')
-  }
-  delete q.page
-  return hrefFor(q)
 }
 
 function onGlobalKey(e) {
@@ -155,69 +112,6 @@ const acResults = ref([])
 const acIndex = ref(-1)
 const searchInputRef = ref(null)
 
-const SECTIONS = [
-  { key: 'collection', label: '收藏庫', kind: 'multi' },
-  { key: 'artist', label: '作者', kind: 'text', placeholder: '作者名（可部分）' },
-  { key: 'series', label: '系列', kind: 'text', placeholder: '系列名（可部分）' },
-  { key: 'copyright', label: '作品', kind: 'multi', tagLike: true },
-  { key: 'character', label: '角色', kind: 'multi', tagLike: true },
-  { key: 'language', label: '語言', kind: 'multi' },
-  { key: 'color_mode', label: '色彩', kind: 'multi' },
-  { key: 'rating', label: '評級', kind: 'multi' },
-  { key: 'work_type', label: '類型', kind: 'multi' },
-  { key: 'general', label: '常見標籤', kind: 'tag', tagLike: true },
-]
-
-const FALLBACK_ENUMS = {
-  rating: [
-    { slug: 'general' }, { slug: 'sensitive' },
-    { slug: 'questionable' }, { slug: 'explicit' },
-  ],
-  color_mode: [
-    { slug: 'full_color', display_zh: '全彩' },
-    { slug: 'grayscale', display_zh: '黑白' },
-    { slug: 'partial_color', display_zh: '部分彩色' },
-  ],
-  work_type: [
-    { slug: 'comic', display_zh: '漫畫' },
-    { slug: 'illustration', display_zh: '插圖' },
-    { slug: 'cg_set', display_zh: 'CG 集' },
-  ],
-}
-
-const enums = reactive({ rating: [], color_mode: [], work_type: [] })
-
-const VALUE_LABELS = reactive({})
-
-function enumLabel(c) {
-  return c.display_zh || c.slug
-}
-
-function setEnum(kind, rows) {
-  enums[kind] = rows
-  for (const c of rows) if (c.display_zh) VALUE_LABELS[c.slug] = c.display_zh
-}
-
-for (const [kind, rows] of Object.entries(FALLBACK_ENUMS)) setEnum(kind, rows)
-
-const NAMES = reactive({ artist: {}, series: {} })
-
-async function loadEnums() {
-  await Promise.all(Object.keys(NAMES).map(async kind => {
-    try {
-      const rows = await (await fetch(`/api/concepts?kind=${kind}`)).json()
-      if (Array.isArray(rows)) NAMES[kind] = Object.fromEntries(rows.filter(c => c.display).map(c => [c.slug, c.display]))
-    } catch {}
-  }))
-  await Promise.all(Object.keys(FALLBACK_ENUMS).map(async kind => {
-    try {
-      const res = await fetch(`/api/concepts?kind=${kind}`)
-      const rows = await res.json()
-      if (Array.isArray(rows) && rows.length) setEnum(kind, rows)
-    } catch {}
-  }))
-}
-
 const collapsed = reactive({
   artist: true, series: true,
   copyright: true, character: true, general: true,
@@ -232,16 +126,6 @@ const QUICK = computed(() => [
     .slice(0, 8)
     .map(t => ({ label: tr(t), dim: 'tag', value: t })),
 ])
-
-function formatDuration(seconds) {
-  const total = Math.round(seconds)
-  const h = Math.floor(total / 3600)
-  const m = Math.floor((total % 3600) / 60)
-  const sec = total % 60
-  return h > 0
-    ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
-    : `${m}:${String(sec).padStart(2, '0')}`
-}
 
 function quickActive(q) {
   return q.dim === 'tag' ? f.tags.includes(q.value) : f[q.dim].includes(q.value)
@@ -322,44 +206,6 @@ function clearAll() {
 
 const hasFilters = computed(() => activeChips.value.length > 0)
 
-const LIST_KEYS = ['collection', 'character', 'copyright', 'language',
-                   'color_mode', 'rating', 'work_type']
-
-function toQuery() {
-  const p = buildParams()
-  p.delete('limit')
-  p.delete('offset')
-  if (page.value) p.set('page', String(page.value + 1))
-  if (similarRef.value) {
-    p.set('similar', similarRef.value)
-    p.set('simMode', similarMode.value)
-  }
-  if (view.value !== 'works') p.set('view', view.value)
-  if (view.value === 'check' && checkJob.value) p.set('job', String(checkJob.value))
-  if (view.value !== 'works') p.set('near', String(near.value))
-  if (selectedWork.value) p.set('work', selectedWork.value.folder_path)
-  if (reading.value) p.set('read', reading.value.path)
-  return Object.fromEntries(p)
-}
-
-function fromQuery(q) {
-  f.tags = q.q ? q.q.split(',') : []
-  f.notTags = q.exclude ? q.exclude.split(',') : []
-  for (const k of ['artist', 'series', 'title']) f[k] = q[k] || ''
-  for (const k of LIST_KEYS) f[k] = q[k] ? q[k].split(',') : []
-  f.mode = q.mode || 'AND'
-  f.sort = q.sort || 'newest'
-  page.value = Math.max(0, (Number(q.page) || 1) - 1)
-  similarRef.value = q.similar || ''
-  similarMode.value = q.simMode || 'similar'
-  view.value = ['copies', 'check'].includes(q.view) ? q.view : 'works'
-  near.value = readNear(q.near) ?? near.value
-  checkJob.value = q.job ? Number(q.job) : checkJob.value
-}
-
-const same = (a, b) => JSON.stringify(Object.entries(a).sort())
-                    === JSON.stringify(Object.entries(b).sort())
-
 let applying = false
 let firstSearch = true
 
@@ -379,24 +225,6 @@ watch(() => route.query, async q => {
 })
 
 watch(selectedWork, () => syncUrl())
-
-function buildParams() {
-  const p = new URLSearchParams()
-  if (f.tags.length) p.set('q', f.tags.join(','))
-  if (f.notTags.length) p.set('exclude', f.notTags.join(','))
-  for (const key of ['artist', 'series', 'title']) {
-    if (f[key]) p.set(key, f[key])
-  }
-  for (const key of ['character', 'copyright', 'language', 'color_mode', 'rating', 'work_type']) {
-    if (f[key].length) p.set(key, f[key].join(','))
-  }
-  p.set('mode', f.mode)
-  p.set('sort', f.sort)
-  if (f.collection.length) p.set('collection', f.collection.join(','))
-  p.set('limit', String(pageSize.value))
-  p.set('offset', String(page.value * pageSize.value))
-  return p
-}
 
 async function pickRandom() {
   const p = buildParams()
@@ -584,14 +412,6 @@ function setView(v) {
   search(true)
 }
 
-function formatBytes(b) {
-  if (b == null) return '—'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let i = 0
-  while (b >= 1024 && i < units.length - 1) { b /= 1024; i++ }
-  return `${b.toFixed(i ? 1 : 0)} ${units[i]}`
-}
-
 const alive = r => (r.places || []).filter(p => p.exists).length
 
 async function revealPlace(p) {
@@ -688,46 +508,6 @@ const pageWindow = computed(() => {
   }
   return withGaps
 })
-
-function trigrams(s) {
-  const out = new Set()
-  for (const w of s.toLowerCase().replace(/[^a-z0-9一-鿿]+/g, ' ').split(' ')) {
-    if (!w) continue
-    const p = `  ${w} `
-    for (let i = 0; i + 3 <= p.length; i++) out.add(p.slice(i, i + 3))
-  }
-  return out
-}
-
-let queryGrams = { key: null, set: new Set() }
-
-function trigramSim(a, b) {
-  if (queryGrams.key !== a) queryGrams = { key: a, set: trigrams(a) }
-  const ga = queryGrams.set, gb = trigrams(b)
-  if (!ga.size || !gb.size) return 0
-  let shared = 0
-  for (const g of ga) if (gb.has(g)) shared++
-  return shared / (ga.size + gb.size - shared)
-}
-
-function rank(raw, tag, clean, zh) {
-  tag = tag.toLowerCase()
-  clean = clean.toLowerCase()
-  if (tag === raw || clean === raw) return 0
-  if (zh === raw) return 1
-  if (tag.startsWith(raw)) return 2
-  const words = clean.split(' ')
-  if (words.includes(raw)) return 3
-  if (words.some(w => w.startsWith(raw))) return 4
-  if (zh && zh.startsWith(raw)) return 5
-  if (zh && zh.includes(raw)) return 6
-  if (clean.includes(raw)) return 7
-  if (raw.length >= 4) {
-    const near = Math.max(trigramSim(raw, clean), zh ? trigramSim(raw, zh) : 0)
-    if (near >= 0.4) return 8
-  }
-  return null
-}
 
 function onInput() {
   const raw = term.value.trim().replace(/^-/, '').toLowerCase()
@@ -914,42 +694,6 @@ function filterBy(dim, value) {
   search(true)
 }
 
-function tr(tag) {
-  if (!tag) return ''
-  const v = tagTranslations.value[tag]
-  if (v && v !== tag && v !== tag.replace(/_/g, ' ')) return v
-  return tag.replace(/_/g, ' ')
-}
-function label(key, value) {
-  return NAMES[key]?.[value] || VALUE_LABELS[value] || (SECTIONS.find(s => s.key === key)?.tagLike ? tr(value) : value)
-}
-function coverUrl(work, w = 480) {
-  return `/api/cover?path=${encodeURIComponent(work.folder_path)}&w=${w}`
-}
-function displaySeries(work) {
-  return work?.series_display || work?.series || ''
-}
-function displayArtist(work) {
-  return work?.artist_display || work?.artist || ''
-}
-function colorClass(m) {
-  return m === 'full_color' ? 'badge-color' : m === 'grayscale' ? 'badge-gray' : 'badge-partial'
-}
-function ratingClass(r) {
-  return `rating-${r}`
-}
-function topTags(tags, n = 6) {
-  const seen = new Set()
-  const out = []
-  for (const tag of Object.keys(tags || {})) {
-    const label = tr(tag)
-    if (seen.has(label)) continue
-    seen.add(label)
-    out.push(tag)
-    if (out.length >= n) break
-  }
-  return out
-}
 function facetList(key) {
   const rows = facets.value[key] || []
   return collapsed[key] ? rows.slice(0, 8) : rows.slice(0, 40)
