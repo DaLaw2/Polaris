@@ -2,6 +2,9 @@
 import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Reader from '../Reader.vue'
+import WorkDrawer from '../search/WorkDrawer.vue'
+import Pager from '../search/Pager.vue'
+import ProfileSidebar from '../search/ProfileSidebar.vue'
 import { api } from '../api'
 import '../search/search.css'
 import { SECTIONS, enums, VALUE_LABELS, NAMES, tagTranslations, enumLabel, loadEnums, resetLabels, tr, label, coverUrl, displaySeries, displayArtist, colorClass, ratingClass, topTags, formatDuration, formatBytes } from '../search/labels'
@@ -57,12 +60,7 @@ const batch = ref(false)
 const picked = reactive(new Set())
 
 const selectedWork = ref(null)
-const selectedOverrides = ref([])
-const overrideError = ref('')
-const addingTag = ref(false)
-const newTagInput = ref('')
-const editingField = ref(null)
-const editFieldValue = ref('')
+const drawer = ref(null)
 
 const reading = ref(null)
 const openError = ref('')
@@ -73,13 +71,9 @@ const { f, buildParams, toQuery, fromQuery, workHref, readHref, similarHref, fil
 
 const SIDEBAR_KEY = 'polaris:sidebar'
 const sidebarOpen = ref(localStorage.getItem(SIDEBAR_KEY) === '1')
-const profiles = ref([])
 function toggleSidebar() {
   sidebarOpen.value = !sidebarOpen.value
   try { localStorage.setItem(SIDEBAR_KEY, sidebarOpen.value ? '1' : '0') } catch {}
-}
-async function loadProfiles() {
-  try { profiles.value = await (await fetch('/api/model-profiles')).json() } catch {}
 }
 
 function onGlobalKey(e) {
@@ -495,20 +489,6 @@ function goPage(n) {
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
-const pageWindow = computed(() => {
-  const n = totalPages.value, c = page.value
-  if (n <= 9) return [...Array(n).keys()]
-  const out = new Set([0, n - 1])
-  for (let i = c - 2; i <= c + 2; i++) if (i >= 0 && i < n) out.add(i)
-  const sorted = [...out].sort((a, b) => a - b)
-  const withGaps = []
-  for (let i = 0; i < sorted.length; i++) {
-    if (i && sorted[i] - sorted[i - 1] > 1) withGaps.push('…')
-    withGaps.push(sorted[i])
-  }
-  return withGaps
-})
-
 function onInput() {
   const raw = term.value.trim().replace(/^-/, '').toLowerCase()
   if (raw.length < 2) { showAC.value = false; return }
@@ -581,110 +561,20 @@ async function showDetail(work) {
     selectedWork.value = null
     return
   }
-  addingTag.value = false
-  editingField.value = null
+  drawer.value.reset()
   const w = await fetch(`/api/work?path=${encodeURIComponent(work.folder_path)}`)
     .then(res => res.json()).catch(() => null)
   if (mine !== detailSeq) return
   selectedWork.value = w || work
-  await loadOverrides(work.folder_path)
+  await drawer.value.loadOverrides(work.folder_path)
 }
 
-async function loadOverrides(path) {
-  const out = await fetch(`/api/work/overrides?path=${encodeURIComponent(path)}`)
-    .then(res => res.json()).catch(() => [])
-  if (selectedWork.value?.folder_path === path) selectedOverrides.value = out
-}
-
-async function postOverride(path, body) {
-  const res = await fetch(`/api/work/overrides?path=${encodeURIComponent(path)}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  const out = await res.json().catch(() => ({ error: 'no response' }))
-  if (!res.ok || out.error) {
-    overrideError.value = out.error || `HTTP ${res.status}`
-    return false
-  }
-  overrideError.value = ''
-  await reloadDrawer(path)
-  return true
-}
-
-async function reloadDrawer(path) {
-  await loadOverrides(path)
-  try {
-    const res = await fetch(`/api/work?path=${encodeURIComponent(path)}`)
-    const w = await res.json()
-    if (w && selectedWork.value?.folder_path === path) selectedWork.value = w
-    const card = w && results.value.find(r => r.work?.folder_path === path)
-    if (card) for (const k of CARD_FIELDS) card.work[k] = w[k]
-  } catch {}
+function applyReloaded(path, w) {
+  if (w && selectedWork.value?.folder_path === path) selectedWork.value = w
+  const card = w && results.value.find(r => r.work?.folder_path === path)
+  if (card) for (const k of CARD_FIELDS) card.work[k] = w[k]
 }
 const CARD_FIELDS = ['artist', 'artist_display', 'series', 'series_display', 'rating', 'color_mode', 'language']
-
-const FIELD_OF = { general: 'tag', character: 'character', copyright: 'series', artist: 'artist' }
-const FIELD_LABEL = {
-  tag: '標籤', character: '角色', series: '系列', artist: '作者',
-  language: '語言', rating: '分級', color_mode: '色彩', work_type: '類型',
-}
-
-function negation(tag, category) {
-  return selectedOverrides.value.find(o =>
-    o.negated && o.field === FIELD_OF[category] && o.value === tag)
-}
-
-function withRemoved(tags, category) {
-  const out = { ...(tags || {}) }
-  for (const o of selectedOverrides.value)
-    if (o.negated && o.field === FIELD_OF[category] && !(o.value in out)) out[o.value] = 0
-  return out
-}
-
-async function dropOverride(o) {
-  if (!selectedWork.value) return
-  const path = selectedWork.value.folder_path
-  const res = await fetch(`/api/overrides/${o.id}`, { method: 'DELETE' })
-  if (!res.ok) { overrideError.value = `HTTP ${res.status}`; return }
-  overrideError.value = ''
-  await reloadDrawer(path)
-}
-
-async function removeTag(tag, category = 'general') {
-  if (!selectedWork.value) return
-  const done = negation(tag, category)
-  if (done) return dropOverride(done)
-  await postOverride(selectedWork.value.folder_path,
-                     { action: 'remove', tag_category: category, original_tag: tag })
-}
-
-async function addTag() {
-  const tag = newTagInput.value.trim()
-  if (!tag || !selectedWork.value) return
-  const path = selectedWork.value.folder_path
-  await postOverride(path, { action: 'add', tag_category: 'general', new_tag: tag })
-  newTagInput.value = ''
-  addingTag.value = false
-}
-
-async function saveField(name) {
-  if (!selectedWork.value) return
-  const value = editFieldValue.value.trim()
-  if (!value) return
-  const path = selectedWork.value.folder_path
-  await postOverride(path, { action: 'set_field', field_name: name, field_value: value })
-  editingField.value = null
-}
-
-function startEdit(name, current) {
-  editingField.value = name
-  editFieldValue.value = current || ''
-}
-
-function isTagRemoved(tag, category = 'general') {
-  return !!negation(tag, category)
-}
 
 function filterBy(dim, value) {
   if (!value) return
@@ -700,7 +590,6 @@ function facetList(key) {
 }
 
 onMounted(async () => {
-  loadProfiles()
   await loadEnums()
   try {
     const [s, t, v] = await Promise.all([
@@ -724,17 +613,7 @@ onMounted(async () => {
 
 <template>
   <div :class="['shell', 'search', { collapsed: !sidebarOpen }]">
-    <nav class="sidenav">
-      <h2>Polaris</h2>
-      <div class="nav-section">Profile</div>
-      <button v-for="p in profiles" :key="p.id"
-              :class="['nav-item', { active: p.active }]">
-        <span class="nav-dot"></span>
-        {{ p.name }}
-      </button>
-      <div class="nav-section nav-bottom">系統</div>
-      <RouterLink to="/" class="nav-item">管理</RouterLink>
-    </nav>
+    <ProfileSidebar />
 
     <div class="app" @click="showAC = false" @contextmenu="e => e.target.closest('input, textarea, a') || e.preventDefault()">
     <header>
@@ -1033,184 +912,14 @@ onMounted(async () => {
           <button v-if="hasFilters" class="chip clear" @click="clearAll">清除篩選</button>
         </div>
 
-        <nav class="pager" v-if="totalPages > 1">
-          <button :disabled="page === 0" @click="goPage(page - 1)">‹</button>
-          <template v-for="(p, i) in pageWindow" :key="i">
-            <span v-if="p === '…'" class="gap">…</span>
-            <button v-else :class="{ on: p === page }" @click="goPage(p)">{{ p + 1 }}</button>
-          </template>
-          <button :disabled="page >= totalPages - 1" @click="goPage(page + 1)">›</button>
-        </nav>
+        <Pager :page="page" :total-pages="totalPages" @go="goPage" />
       </main>
     </div>
 
-    <div class="drawer-scrim" v-if="selectedWork" @click="selectedWork = null"></div>
-    <aside class="drawer" v-if="selectedWork">
-      <div class="drawer-head">
-        <h2>{{ selectedWork.folder_name }}</h2>
-        <button class="icon" @click="selectedWork = null">✕</button>
-      </div>
-      <div class="drawer-body">
-        <img class="drawer-cover" :src="coverUrl(selectedWork, 960)" />
-
-        <div class="row" v-if="selectedWork.artist">
-          <b>作者</b>
-          <template v-if="editingField !== 'artist'">
-            <button class="link" @click="filterBy('artist', selectedWork.artist)">{{ selectedWork.artist }}</button>
-            <button class="mini" @click="startEdit('artist', selectedWork.artist)">✏️</button>
-          </template>
-          <template v-else>
-            <input v-model="editFieldValue" class="edit" @keydown.enter="saveField('artist')" @keydown.esc="editingField = null" />
-            <button class="mini ok" @click="saveField('artist')">✓</button>
-            <button class="mini" @click="editingField = null">✕</button>
-          </template>
-        </div>
-
-
-        <div class="row">
-          <b>系列</b>
-          <template v-if="editingField !== 'series'">
-            <button class="link" v-if="selectedWork.series" @click="filterBy('series', selectedWork.series)">
-              {{ displaySeries(selectedWork) }}
-            </button>
-            <span v-else class="muted">(無)</span>
-            <button class="mini" @click="startEdit('series', selectedWork.series)">✏️</button>
-          </template>
-          <template v-else>
-            <input v-model="editFieldValue" class="edit" @keydown.enter="saveField('series')" @keydown.esc="editingField = null" />
-            <button class="mini ok" @click="saveField('series')">✓</button>
-            <button class="mini" @click="editingField = null">✕</button>
-          </template>
-        </div>
-
-        <div class="row" v-if="selectedWork.language">
-          <b>語言</b>
-          <button class="link" @click="filterBy('language', selectedWork.language)">{{ selectedWork.language }}</button>
-        </div>
-
-        <div class="row">
-          <b>評級</b>
-          <template v-if="editingField !== 'rating'">
-            <span v-if="selectedWork.rating"
-                  :class="['badge', ratingClass(selectedWork.rating)]">
-              {{ VALUE_LABELS[selectedWork.rating] || selectedWork.rating }}
-            </span>
-            <span v-else class="badge dim">未判定</span>
-            <button class="mini" @click="startEdit('rating', selectedWork.rating)">✏️</button>
-          </template>
-          <template v-else>
-            <select v-model="editFieldValue" class="edit" @change="saveField('rating')">
-              <option value="" disabled>未判定</option>
-              <option v-for="c in enums.rating" :key="c.slug" :value="c.slug">
-                {{ enumLabel(c) }}
-              </option>
-            </select>
-            <button class="mini" @click="editingField = null">✕</button>
-          </template>
-        </div>
-
-        <div class="row">
-          <b>色彩</b>
-          <template v-if="editingField !== 'color_mode'">
-            <span v-if="selectedWork.color_mode"
-                  :class="['badge', colorClass(selectedWork.color_mode)]">
-              {{ VALUE_LABELS[selectedWork.color_mode] || selectedWork.color_mode }}
-            </span>
-            <span v-else class="badge dim">未判定</span>
-            <button class="mini" @click="startEdit('color_mode', selectedWork.color_mode)">✏️</button>
-          </template>
-          <template v-else>
-            <select v-model="editFieldValue" class="edit" @change="saveField('color_mode')">
-              <option value="" disabled>未判定</option>
-              <option v-for="c in enums.color_mode" :key="c.slug" :value="c.slug">
-                {{ enumLabel(c) }}
-              </option>
-            </select>
-            <button class="mini" @click="editingField = null">✕</button>
-          </template>
-        </div>
-
-        <div class="row"><b>類型</b> <span>{{ VALUE_LABELS[selectedWork.work_type] || selectedWork.work_type || '未判定' }}</span></div>
-
-        <div class="block" v-if="Object.keys(withRemoved(selectedWork.copyright_tags, 'copyright')).length">
-          <b>作品</b>
-          <div class="cloud">
-            <span v-for="(c, tag) in withRemoved(selectedWork.copyright_tags, 'copyright')" :key="tag"
-                  :class="['tag', 'tag-copy', 'tag-edit', { removed: isTagRemoved(tag, 'copyright') }]"
-                  :title="tag">
-              <button class="tag-main" @click="filterBy('copyright', tag)">{{ tr(tag) }}</button>
-              <button class="tag-x" @click.stop="removeTag(tag, 'copyright')"
-                      :title="isTagRemoved(tag, 'copyright') ? '取消移除' : '這部不是這個系列'">
-                {{ isTagRemoved(tag, 'copyright') ? '↺' : '✕' }}
-              </button>
-            </span>
-          </div>
-        </div>
-
-        <div class="block" v-if="Object.keys(withRemoved(selectedWork.character_tags, 'character')).length">
-          <b>角色</b>
-          <div class="cloud">
-            <span v-for="(c, tag) in withRemoved(selectedWork.character_tags, 'character')" :key="tag"
-                  :class="['tag', 'tag-char', 'tag-edit', { removed: isTagRemoved(tag, 'character') }]"
-                  :title="tag">
-              <button class="tag-main" @click="filterBy('character', tag)">{{ tr(tag) }}</button>
-              <button class="tag-x" @click.stop="removeTag(tag, 'character')"
-                      :title="isTagRemoved(tag, 'character') ? '取消移除' : '這部沒有這個角色'">
-                {{ isTagRemoved(tag, 'character') ? '↺' : '✕' }}
-              </button>
-            </span>
-          </div>
-        </div>
-
-        <div class="block">
-          <b>標籤</b>
-          <button class="mini" @click="addingTag = !addingTag">＋</button>
-          <div v-if="addingTag" class="addrow">
-            <input v-model="newTagInput" class="edit" placeholder="新增標籤 (英文)"
-                   @keydown.enter="addTag" @keydown.esc="addingTag = false" />
-            <button class="mini ok" @click="addTag">✓</button>
-          </div>
-          <div class="cloud">
-            <span v-for="(conf, tag) in withRemoved(selectedWork.general_tags, 'general')" :key="tag"
-                  :class="['tag', 'tag-edit', { removed: isTagRemoved(tag) }]"
-                  :title="`${tag} (${Number(conf).toFixed(3)})`">
-              <button class="tag-main" @click="filterBy('tags', tag)">{{ tr(tag) }}</button>
-              <button class="tag-x" @click.stop="removeTag(tag)"
-                      :title="isTagRemoved(tag) ? '取消移除' : '移除'">
-                {{ isTagRemoved(tag) ? '↺' : '✕' }}
-              </button>
-            </span>
-          </div>
-        </div>
-
-        <div class="block err" v-if="overrideError">
-          <div class="label">未能儲存</div>
-          <div>{{ overrideError }}</div>
-        </div>
-        <div class="block" v-if="selectedOverrides.length">
-          <b>修正紀錄</b>
-          <div class="overrides">
-            <div v-for="o in selectedOverrides" :key="o.id" class="ov">
-              <span v-if="o.negated" class="ov-rm">移除{{ FIELD_LABEL[o.field] || o.field }} {{ tr(o.value) }}</span>
-              <span v-else class="ov-add">{{ FIELD_LABEL[o.field] || o.field }} → {{ tr(o.value) }}</span>
-              <button class="mini" @click="dropOverride(o)" title="收回這筆修正">✕</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="drawer-foot">
-          <button class="wide ok" @click="read(selectedWork)">觀看</button>
-          <div class="addrow">
-            <button class="wide" @click="findSimilar(selectedWork); selectedWork = null">
-              找類似作品
-            </button>
-            <button class="wide" @click="openOnDesktop(selectedWork)">在桌面開啟</button>
-          </div>
-          <div class="block err" v-if="openError">{{ openError }}</div>
-          <code class="path">{{ selectedWork.folder_path }}</code>
-        </div>
-      </div>
-    </aside>
+    <WorkDrawer ref="drawer" :work="selectedWork" :open-error="openError"
+                @close="selectedWork = null" @filter="filterBy" @read="read"
+                @find-similar="findSimilar($event); selectedWork = null"
+                @open-desktop="openOnDesktop" @reloaded="applyReloaded" />
 
     <Reader v-if="reading" :path="reading.path" :title="reading.title"
             @close="closeReader" />
