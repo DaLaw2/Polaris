@@ -261,7 +261,7 @@ class SearchEngine:
                 GROUP BY et.work_id
             )
         """
-        return cte, "COALESCE(r.score, 0) DESC, w.analyzed_at DESC"
+        return cte, "COALESCE(r.score, 0) DESC, w.id DESC"
 
     async def search_tags(
         self,
@@ -336,7 +336,7 @@ class SearchEngine:
             claim_join = ("LEFT JOIN claim_layer cl ON cl.work_id = w.id"
                           if claim_cte else "")
             claim_order = "COALESCE(cl.priority, 0) DESC, " if claim_cte else ""
-            order = (claim_order + (rel_order or "w.analyzed_at DESC")
+            order = (claim_order + (rel_order or "w.id DESC")
                      + self.PAGING_TIEBREAK)
 
             rows = await conn.fetch(f"""
@@ -562,12 +562,12 @@ class SearchEngine:
                 rel_select = "r.score" if rel_cte else "NULL::float8"
                 rel_join = "LEFT JOIN relevance r ON r.work_id = w.id" if rel_cte else ""
                 order = {
-                    "relevance": rel_order or "w.analyzed_at DESC",
-                    "newest": "w.analyzed_at DESC",
-                    "oldest": "w.analyzed_at ASC",
+                    "relevance": rel_order or "w.id DESC",
+                    "newest": "w.id DESC",
+                    "oldest": "w.id ASC",
                     "title": "COALESCE(w.title, w.folder_name) ASC",
                     "pages": "w.total_images DESC",
-                }.get(sort, "w.analyzed_at DESC") + self.PAGING_TIEBREAK
+                }.get(sort, "w.id DESC") + self.PAGING_TIEBREAK
 
                 rows = await conn.fetch(f"""
                     {self._with(rel_cte)}
@@ -929,7 +929,7 @@ class SearchEngine:
                     SELECT w.*, 0.0 as distance
                     FROM works_effective w
                     WHERE {where}
-                    ORDER BY w.analyzed_at DESC{self.PAGING_TIEBREAK}
+                    ORDER BY w.id DESC{self.PAGING_TIEBREAK}
                     LIMIT ${lp} OFFSET ${op}
                 """, *page_params)
 
