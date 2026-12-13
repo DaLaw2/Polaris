@@ -79,7 +79,8 @@ async def pages(conn, folder: Path, n: int) -> None:
     for i, a in enumerate(np.random.default_rng(2).integers(0, 256, (n, 64, 48, 3), np.uint8)):
         Image.fromarray(a).save(folder / f"{i:03}.png")
     await conn.execute(
-        "WITH c AS (INSERT INTO collections (name, root) VALUES ($1, $2)), "
+        "WITH c AS (INSERT INTO collections (name, root, profile_id) "
+        "VALUES ($1, $2, (SELECT min(id) FROM model_profiles WHERE maintained))), "
         "w AS (INSERT INTO works (content_key) VALUES ('build-test:1') RETURNING id), "
         "p AS (INSERT INTO work_paths (work_id, path, collection) "
         "      SELECT id, $3, $1 FROM w), "

@@ -49,8 +49,8 @@ async def main():
         async with state.store.acquire() as conn:
             await clean(conn)
             before = (await api.stats())["total_works"]
-            await conn.execute("INSERT INTO collections (name, root, searchable) "
-                               "VALUES ($1, '/st-test', TRUE)", COLL)
+            await conn.execute("INSERT INTO collections (name, root, searchable, profile_id) "
+                               "VALUES ($1, '/st-test', TRUE, (SELECT min(id) FROM model_profiles WHERE maintained))", COLL)
             fake = await member(conn, "fake", ["general", "character", "embedding"])
             run = await ingest.begin_run(conn, TAG)
             for key, scores, vec in (
@@ -68,7 +68,7 @@ async def main():
         for q, mode, want in (("st-red", "AND", {"a", "b"}),
                               ("st-red st-blue", "AND", {"b"}),
                               ("st-red st-blue", "OR", {"a", "b", "c"})):
-            got = await api.search(q=q, mode=mode, limit=50, collection=COLL)
+            got = await call(api.search, q=q, mode=mode, limit=50, collection=COLL)
             assert set(names(got)) == want, (q, mode, names(got))
         print("  ok  tag search ANDs and ORs")
 
@@ -84,15 +84,32 @@ async def main():
         assert {f["value"] for f in out["facets"]["character"]} == {"st-hero"}
         print("  ok  faceted search filters, excludes and counts facets")
 
+        async with state.store.acquire() as conn:
+            for key, title in (("a", "Sensei Notes"), ("b", "Suihei Sen"),
+                               ("c", "水平線 50%_off")):
+                await conn.execute(
+                    "UPDATE derived.work_search SET title = $2 "
+                    "WHERE folder_path = $1", f"/{COLL}/{key}", title)
+        for q in ("sensei", "sen", "Notes"):
+            out = await call(api.search_faceted, q=q, collection=COLL)
+            assert out["total"] == 0, (q, names(out["results"]))
+        for title, want in (("sen", ["b"]), ("SENSEI", ["a"]), ("水平", ["c"]),
+                            ("50%_off", ["c"]), ("%", ["c"]), ("_", ["c"]),
+                            ("sensei notes", ["a"]), ("ei No", []), ("ns", [])):
+            out = await call(api.search_faceted, title=title, collection=COLL)
+            assert sorted(names(out["results"])) == want, (title, names(out["results"]))
+        print("  ok  tag terms never match names; names match whole Latin words, "
+              "CJK substrings and literal wildcards")
+
         out = await call(api.similar, path=a, collection=COLL)
         near = out["results"]
-        assert names(near) == ["b", "c"] and near[0].score > near[1].score, near
-        assert out["total"] == 2, out["total"]
+        assert names(near) == ["a", "b", "c"] and near[1].score > near[2].score, near
+        assert out["total"] == 3, out["total"]
         assert await call(api.similar, path="/nowhere", collection=COLL) == {
             "results": [], "total": 0}
         out = await call(api.hybrid, q="st-blue", similar_to=a, collection=COLL)
         assert names(out["results"]) == ["b", "c"] and out["total"] == 2, out
-        print("  ok  similar ranks by vector without the reference; hybrid filters then ranks")
+        print("  ok  similar ranks by vector with the reference first; hybrid filters then ranks")
 
         work = await api.get_work(path=a)
         assert work.folder_name == "a" and work.collection == COLL, work

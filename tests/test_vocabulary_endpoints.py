@@ -129,8 +129,8 @@ async def main():
     try:
         async with state.store.acquire() as conn:
             await clean(conn)
-            await conn.execute("INSERT INTO collections (name, root, searchable) "
-                               "VALUES ($1, '/vt-test', FALSE)", COLL)
+            await conn.execute("INSERT INTO collections (name, root, searchable, profile_id) "
+                               "VALUES ($1, '/vt-test', FALSE, (SELECT min(id) FROM model_profiles WHERE maintained))", COLL)
             await member(conn, "fake", ("general", "character", "copyright"))
             run = await ingest.begin_run(conn, TAG)
             a = await ingest.record_observation(conn, run, observed("a", [
@@ -153,7 +153,7 @@ async def main():
                 "SELECT params FROM scan_jobs WHERE id = $1", placed["jobs"][0]))
             assert set(params["works"]) == {a, b}, params
             assert await worker.enqueue_derive(
-                conn, await profiles.active_profile(conn)) not in placed["jobs"]
+                conn, await profiles.profile_for(conn)) not in placed["jobs"]
         await run_derives()
         async with state.store.acquire() as conn:
             assert await characters(conn, a) == {"vt-char-a", "vt-dup"}

@@ -45,18 +45,18 @@ async def refused(call, status: int, code: str | None = None):
 
 
 async def member(conn, backend: str, roles=(), yields: bool = False) -> int:
-    """Put `backend`'s version in the active profile with these roles."""
+    """Put `backend`'s version in the default profile with these roles."""
     from polaris.models import profiles
 
     version = await profiles.model_version(conn, backend)
     await conn.execute(
         "INSERT INTO model_profile_members (profile_id, model_version_id, rank) "
-        "VALUES (active_profile_id(), $1, 1) ON CONFLICT DO NOTHING", version)
+        "VALUES ((SELECT min(id) FROM model_profiles WHERE maintained), $1, 1) ON CONFLICT DO NOTHING", version)
     for role in roles:
         await conn.execute(
             "INSERT INTO model_profile_roles "
             "(profile_id, model_version_id, role, yields) "
-            "VALUES (active_profile_id(), $1, $2, $3) ON CONFLICT DO NOTHING",
+            "VALUES ((SELECT min(id) FROM model_profiles WHERE maintained), $1, $2, $3) ON CONFLICT DO NOTHING",
             version, role, yields)
     return version
 

@@ -54,16 +54,26 @@ async def sync_thresholds(conn, backends,
     return written, changed
 
 
-async def active_profile(conn) -> int:
-    return await conn.fetchval("SELECT active_profile_id()")
+async def profile_for(conn, collection: str | None = None) -> int | None:
+    """The profile `collection` is bound to; failing that, the first
+    searchable collection's, then the first collection's; failing that,
+    the lowest maintained one."""
+    return await conn.fetchval(
+        "SELECT COALESCE("
+        "  (SELECT profile_id FROM collections WHERE name = $1),"
+        "  (SELECT profile_id FROM collections WHERE searchable"
+        "   ORDER BY ordinal, name LIMIT 1),"
+        "  (SELECT profile_id FROM collections ORDER BY ordinal, name LIMIT 1),"
+        "  (SELECT min(id) FROM model_profiles WHERE maintained))",
+        collection)
 
 
-async def embedding_version(conn) -> int | None:
-    """The model version whose work vectors the active profile searches."""
+async def embedding_version(conn, profile: int) -> int | None:
+    """The model version whose work vectors `profile` searches."""
     return await conn.fetchval(
         "SELECT model_version_id FROM model_profile_roles "
-        "WHERE profile_id = active_profile_id() AND role = 'embedding' "
-        "ORDER BY model_version_id LIMIT 1")
+        "WHERE profile_id = $1 AND role = 'embedding' "
+        "ORDER BY model_version_id LIMIT 1", profile)
 
 
 def snapshot_revision(model_path: str | None) -> str | None:

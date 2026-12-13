@@ -30,6 +30,7 @@ export function useSearchUrl({ page, pageSize, similarRef, similarMode, view, ch
     mode: 'AND',
     sort: 'newest',
     collection: [],
+    profile: '',
   })
 
   function buildParams() {
@@ -45,6 +46,7 @@ export function useSearchUrl({ page, pageSize, similarRef, similarMode, view, ch
     p.set('mode', f.mode)
     p.set('sort', f.sort)
     if (f.collection.length) p.set('collection', f.collection.join(','))
+    if (f.profile) p.set('profile', f.profile)
     p.set('limit', String(pageSize.value))
     p.set('offset', String(page.value * pageSize.value))
     return p
@@ -74,6 +76,7 @@ export function useSearchUrl({ page, pageSize, similarRef, similarMode, view, ch
     for (const k of LIST_KEYS) f[k] = q[k] ? q[k].split(',') : []
     f.mode = q.mode || 'AND'
     f.sort = q.sort || 'newest'
+    f.profile = q.profile || ''
     page.value = Math.max(0, (Number(q.page) || 1) - 1)
     similarRef.value = q.similar || ''
     similarMode.value = q.simMode || 'similar'
@@ -106,6 +109,12 @@ export function useSearchUrl({ page, pageSize, similarRef, similarMode, view, ch
     delete q.page
     return hrefFor(q)
   }
+  function profileHref(id) {
+    const q = { ...baseQuery.value, profile: String(id) }
+    delete q.collection
+    delete q.page
+    return hrefFor(q)
+  }
 
-  return { f, buildParams, toQuery, fromQuery, workHref, readHref, similarHref, filterHref }
+  return { f, buildParams, toQuery, fromQuery, workHref, readHref, similarHref, filterHref, profileHref }
 }

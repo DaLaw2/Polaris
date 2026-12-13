@@ -45,11 +45,11 @@ async def main() -> None:
     try:
         async with state.store.acquire() as conn:
             await clean(conn)
-            await conn.execute("INSERT INTO collections (name, root, searchable) "
-                               "VALUES ($1, $2, FALSE)", COLL, "/" + COLL)
+            await conn.execute("INSERT INTO collections (name, root, searchable, profile_id) "
+                               "VALUES ($1, $2, FALSE, (SELECT min(id) FROM model_profiles WHERE maintained))", COLL, "/" + COLL)
             was = float(await conn.fetchval(
                 "SELECT value FROM model_profile_params WHERE profile_id = "
-                "active_profile_id() AND name = 'score:general'"))
+                "(SELECT min(id) FROM model_profiles WHERE maintained) AND name = 'score:general'"))
 
         listed = (await derivation_api.list_params())["params"]
         by_name = {p["name"]: p for p in listed}

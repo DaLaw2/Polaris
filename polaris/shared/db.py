@@ -38,7 +38,8 @@ class Store:
         async with self.acquire() as conn:
             await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
             await init_schema(conn)
-            await check(conn)
+            if (await check(conn)).free:
+                await init_schema(conn)
 
     async def close(self) -> None:
         """Close the connection pool."""

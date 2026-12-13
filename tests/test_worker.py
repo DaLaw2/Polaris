@@ -126,7 +126,7 @@ async def main():
     a, b = await asyncpg.connect(DSN), await asyncpg.connect(DSN)
     try:
         await a.execute("DELETE FROM scan_jobs; DELETE FROM scan_workers")
-        p = await profiles.active_profile(a)
+        p = await profiles.profile_for(a)
         await claims(a, b, p)
         await a.execute("DELETE FROM scan_jobs")
         await roster(a, p)

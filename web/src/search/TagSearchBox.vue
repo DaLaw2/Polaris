@@ -1,80 +1,66 @@
 <script setup>
-import { ref, nextTick } from 'vue'
-import { rank } from './autocomplete'
+import { ref, computed, nextTick } from 'vue'
+import { suggest, spaced, CATEGORY_LABEL } from './autocomplete'
 
 const props = defineProps({ vocabulary: Array, loading: Boolean })
-const emit = defineEmits(['add'])
+const emit = defineEmits(['pick'])
 
 const term = ref('')
 const showAC = ref(false)
-const acResults = ref([])
-const acIndex = ref(-1)
+const rows = ref([])
+const acIndex = ref(0)
 const searchInputRef = ref(null)
+const listRef = ref(null)
+
+const candidates = computed(() => rows.value.filter(r => r.category !== 'title'))
+const nameRow = computed(() => rows.value.find(r => r.category === 'title'))
 
 defineExpose({ close: () => { showAC.value = false } })
 
 function onInput() {
-  const raw = term.value.trim().replace(/^-/, '').toLowerCase()
-  if (raw.length < 2) { showAC.value = false; return }
-  const scored = []
-  for (const item of props.vocabulary) {
-    const clean = item.tag.replace(/_/g, ' ')
-    const tier = rank(raw, item.tag, clean, item.zh)
-    if (tier === null) continue
-    scored.push({ tier, item, clean })
-  }
-  scored.sort((a, b) => a.tier - b.tier || b.item.works - a.item.works)
-  const seen = new Set()
-  const out = []
-  for (const { tier, item, clean } of scored) {
-    const key = item.key || item.tag
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push({ en: item.tag, zh: item.zh, clean, guess: tier === 8,
-               works: item.works, category: item.category })
-    if (out.length >= 12) break
-  }
-  acResults.value = out
-  acIndex.value = -1
-  showAC.value = acResults.value.length > 0
+  rows.value = suggest(props.vocabulary, term.value)
+  acIndex.value = 0
+  showAC.value = rows.value.length > 0
+  nextTick(() => { if (listRef.value) listRef.value.scrollTop = 0 })
 }
 
-function commitTerm(value) {
-  const raw = (value ?? term.value).trim()
-  if (!raw) return
-  const negate = raw.startsWith('-')
-  const tag = negate ? raw.slice(1) : raw
-  if (!tag) return
+function commit() {
+  const list = showAC.value ? rows.value : suggest(props.vocabulary, term.value)
+  const row = list[showAC.value ? acIndex.value : 0]
+  if (!row) return
   term.value = ''
   showAC.value = false
-  emit('add', tag, negate)
+  emit('pick', row)
   nextTick(() => searchInputRef.value?.focus())
 }
 
+function pick(i) {
+  acIndex.value = i
+  commit()
+}
+
+function move(step) {
+  acIndex.value = Math.max(0, Math.min(acIndex.value + step, rows.value.length - 1))
+  nextTick(() => listRef.value?.querySelector('.ac-row.on')?.scrollIntoView({ block: 'nearest' }))
+}
+
 function onKeydown(e) {
+  if (e.isComposing) return
+  if (e.key === 'Enter') { e.preventDefault(); commit(); return }
   if (e.key === 'Escape') { showAC.value = false; return }
   if (!showAC.value) return
-  if (e.key === 'ArrowDown') {
+  if (e.key === 'ArrowDown') { e.preventDefault(); move(1) }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1) }
+  else if (e.key === 'Tab') {
     e.preventDefault()
-    acIndex.value = Math.min(acIndex.value + 1, acResults.value.length - 1)
-  } else if (e.key === 'ArrowUp') {
-    e.preventDefault()
-    acIndex.value = Math.max(acIndex.value - 1, -1)
-  } else if (e.key === 'Tab') {
-    e.preventDefault()
-    if (acIndex.value >= 0) term.value = acResults.value[acIndex.value].en
+    const row = rows.value[acIndex.value]
+    term.value = (row.negate ? '-' : '') + (row.category === 'title' ? row.value : spaced(row.value))
+    onInput()
   }
 }
 
-function onEnter(e) {
-  const negate = term.value.trim().startsWith('-')
-  if (showAC.value && acIndex.value >= 0) {
-    e.preventDefault()
-    commitTerm((negate ? '-' : '') + acResults.value[acIndex.value].en)
-    return
-  }
-  commitTerm()
-}
+const main = row => row.zh || spaced(row.value)
+const original = row => (row.zh && row.zh !== spaced(row.value) ? spaced(row.value) : '')
 </script>
 
 <template>
@@ -86,27 +72,41 @@ function onEnter(e) {
       placeholder="加入標籤篩選…（打 -tag 排除，Enter 送出）"
       @input="onInput"
       @keydown="onKeydown"
-      @keydown.enter="onEnter"
       @focus="onInput"
     />
-    <button class="go" @click="commitTerm()" :disabled="loading">
+    <button class="go" @click="commit" :disabled="loading">
       {{ loading ? '…' : '加入' }}
     </button>
     <div class="ac" v-if="showAC">
+      <div class="ac-list" ref="listRef" v-if="candidates.length">
+        <div
+          v-for="(row, i) in candidates"
+          :key="row.category + '\u0000' + row.value"
+          :class="['ac-row', { on: i === acIndex }]"
+          @click="pick(i)"
+          @mouseenter="acIndex = i"
+        >
+          <span class="ac-label" :title="original(row) ? `${main(row)} ${original(row)}` : main(row)">
+            <span class="ac-neg" v-if="row.negate">排除</span>{{ main(row) }}<span class="ac-en" v-if="original(row)">{{ original(row) }}</span>
+          </span>
+          <span class="ac-cat" v-if="row.guess">相近</span>
+          <span :class="['ac-cat', 'ac-' + row.category]">{{ CATEGORY_LABEL[row.category] }}</span>
+          <span class="ac-n">{{ row.works }}</span>
+        </div>
+      </div>
       <div
-        v-for="(item, i) in acResults"
-        :key="item.en"
-        :class="['ac-row', { on: i === acIndex }]"
-        @click="commitTerm((term.trim().startsWith('-') ? '-' : '') + item.en)"
-        @mouseenter="acIndex = i"
+        v-if="nameRow"
+        :class="['ac-row', 'ac-name', { on: acIndex === candidates.length, alone: !candidates.length }]"
+        @click="pick(candidates.length)"
+        @mouseenter="acIndex = candidates.length"
       >
-        <span class="ac-zh">{{ item.zh || item.clean }}</span>
-        <span class="ac-en">{{ item.clean }}</span>
-        <span class="ac-cat" v-if="item.guess">相近</span>
-        <span class="ac-cat" v-if="item.category !== 'general'">
-          {{ item.category === 'character' ? '角色' : item.category }}
+        <span class="ac-label" :title="nameRow.value">
+          <svg class="ac-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>以「<b>{{ nameRow.value }}</b>」搜尋名稱
         </span>
-        <span class="ac-n">{{ item.works }}</span>
+        <span class="ac-cat ac-title">名稱</span>
+        <span class="ac-n"></span>
       </div>
     </div>
   </div>

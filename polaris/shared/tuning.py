@@ -64,8 +64,8 @@ INSERT INTO derivation_params (name, value) VALUES
     """ + _values(GLOBAL_PARAMS) + """
 ON CONFLICT (name) DO NOTHING;
 
-INSERT INTO model_profiles (name, active, maintained)
-SELECT 'default', TRUE, TRUE
+INSERT INTO model_profiles (name, maintained)
+SELECT 'default', TRUE
 WHERE NOT EXISTS (SELECT 1 FROM model_profiles);
 
 INSERT INTO model_profile_params (profile_id, name, value)
@@ -107,26 +107,35 @@ def is_profile_param(name: str) -> bool:
 
 
 async def params(conn, defaults: dict[str, float]) -> dict[str, float]:
-    """Parameters by name, from the installation or the active profile,
-    defaulting to the caller's."""
+    """Installation parameters by name, defaulting to the caller's."""
     rows = await conn.fetch(
-        "SELECT name, value FROM derivation_params WHERE name = ANY($1::text[]) "
-        "UNION ALL "
-        "SELECT name, value FROM model_profile_params "
-        "WHERE profile_id = active_profile_id() AND name = ANY($1::text[])",
+        "SELECT name, value FROM derivation_params WHERE name = ANY($1::text[])",
         list(defaults))
+    stored = {r["name"]: float(r["value"]) for r in rows}
+    return {k: stored.get(k, v) for k, v in defaults.items()}
+
+
+async def profile_params(conn, profile: int,
+                         defaults: dict[str, float]) -> dict[str, float]:
+    """One model profile's parameters by name, defaulting to the caller's."""
+    rows = await conn.fetch(
+        "SELECT name, value FROM model_profile_params "
+        "WHERE profile_id = $1 AND name = ANY($2::text[])",
+        profile, list(defaults))
     stored = {r["name"]: float(r["value"]) for r in rows}
     return {k: stored.get(k, v) for k, v in defaults.items()}
 
 
 async def set_param(conn, name: str, value: float,
                     profile: int | None = None) -> None:
-    """Change a parameter where it lives: the given or active profile for a
-    profile parameter, the installation otherwise."""
+    """Change a parameter where it lives: `profile` for a profile
+    parameter, the installation otherwise."""
     if is_profile_param(name):
+        if profile is None:
+            raise ValueError(f"{name} belongs to a model profile; name one")
         await conn.execute(
             "INSERT INTO model_profile_params (profile_id, name, value) "
-            "VALUES (COALESCE($1::smallint, active_profile_id()), $2, $3) "
+            "VALUES ($1, $2, $3) "
             "ON CONFLICT (profile_id, name) DO UPDATE SET value = EXCLUDED.value",
             profile, name, value)
     else:

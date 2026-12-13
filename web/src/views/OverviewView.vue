@@ -30,7 +30,6 @@ const jobs = computed(() => o.value?.jobs || [])
 watch(jobs, note, { immediate: true })
 
 const profiles = ref([])
-const active = computed(() => profiles.value.find(p => p.active))
 onMounted(async () => {
   try { profiles.value = (await api('/api/model-profiles')).profiles } catch (e) { toast.bad(e) }
 })
@@ -48,9 +47,11 @@ onMounted(async () => {
       <div class="sub">可搜尋 {{ n(collections.filter(c => c.searchable).length) }}</div>
     </div>
     <div class="stat">
-      <dt>使用中的設定檔</dt>
-      <dd class="ov-name">{{ active?.name || '—' }}</dd>
-      <div v-if="active" class="sub">{{ n(active.members.length) }} 個模型</div>
+      <dt>設定檔</dt>
+      <dd>{{ n(profiles.length) }}</dd>
+      <div v-for="p in profiles" :key="p.id" class="sub ov-prof">
+        <span>{{ p.name }}</span><span>{{ n(p.collections.length) }} 個收藏庫</span>
+      </div>
     </div>
   </dl>
 
@@ -88,7 +89,9 @@ onMounted(async () => {
 
 <style>
 .admin .ov-stats { margin-bottom: var(--s-5); grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.admin .ov-name { font-size: var(--fs-xl); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.admin .ov-prof { display: flex; gap: var(--s-2); }
+.admin .ov-prof span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.admin .ov-prof span:last-child { margin-left: auto; flex: none; }
 .admin .ov-row { grid-template-columns: minmax(0, 1fr) 6rem auto; }
 .admin .ov-n { font-weight: 700; color: var(--orange); }
 .admin .ov-all { margin-left: auto; }

@@ -12,7 +12,7 @@ from polaris import config, state
 from polaris.catalog import identity, trash
 from polaris.catalog.api import _forget_check_roots, _readable, _size
 from polaris.jobs import worker
-from polaris.models.api import _profile_id
+from polaris.models.api import _profile_row
 from polaris.observation import checking, scanning
 from polaris.search import queries
 from polaris.search.api import _work_to_item_resolved
@@ -38,14 +38,37 @@ def _under_a_collection(path: str) -> Path:
 
 class ScanJobRequest(BaseModel):
     """A rescan of what is registered under a collection or a folder, or
-    `paths` to register as works and scan. `profile` defaults to the
-    active model profile."""
+    `paths` to register as works and scan. Each runs under the profile its
+    collection is bound to."""
 
     collection: str | None = None
     path: str | None = None
     paths: list[str] | None = None
-    profile: str | None = None
     force: bool = False
+
+
+async def _collection_profile(conn, name: str) -> int:
+    """The profile a collection is bound to; 404 for no such collection."""
+    pid = await conn.fetchval(
+        "SELECT profile_id FROM collections WHERE name = $1", name)
+    if pid is None:
+        raise refuse(404, "collection_not_found", f"no collection {name!r}",
+                     name=name)
+    return pid
+
+
+async def _enqueue_scan(conn, pid: int, *, force: bool = False,
+                        collection: str | None = None,
+                        path: str | None = None,
+                        paths: list[str] | None = None) -> int:
+    """Queue one scan under `pid`; 400 if the profile has no models."""
+    try:
+        params = await scanning.freeze(conn, pid, force=force, paths=paths)
+    except ValueError as e:
+        raise refuse(400, "profile_has_no_members", str(e)) from None
+    return await worker.enqueue(conn, "scan", collection=collection,
+                                path=path, params=params,
+                                model_profile_id=pid)
 
 
 def _registrable(target: Path) -> bool:
@@ -58,7 +81,10 @@ def _registrable(target: Path) -> bool:
 
 @router.post("/api/scan/jobs")
 async def create_scan_job(req: ScanJobRequest):
-    """Ask for a scan under a model profile. Returns the id to watch."""
+    """Ask for a scan. One job per model profile the request reaches:
+    paths are grouped by their collection's profile, and a scan of every
+    searchable collection by the profiles those are bound to. Returns the
+    ids to watch."""
     if req.paths is not None:
         if not req.paths:
             raise refuse(400, "paths_required",
@@ -72,18 +98,44 @@ async def create_scan_job(req: ScanJobRequest):
     elif req.path:
         _under_a_collection(req.path)
 
+    async with state.store.acquire() as conn, conn.transaction():
+        if req.paths is not None:
+            groups: dict[int, list[str]] = {}
+            for path in req.paths:
+                pid = await _collection_profile(
+                    conn, config.collection_for(path).name)
+                groups.setdefault(pid, []).append(path)
+            job_ids = [await _enqueue_scan(conn, pid, force=req.force,
+                                           paths=paths)
+                       for pid, paths in sorted(groups.items())]
+        elif req.collection or req.path:
+            pid = await _collection_profile(
+                conn, req.collection or config.collection_for(req.path).name)
+            job_ids = [await _enqueue_scan(conn, pid, force=req.force,
+                                           collection=req.collection,
+                                           path=req.path)]
+        else:
+            job_ids = [await _enqueue_scan(conn, r["profile_id"],
+                                           force=req.force)
+                       for r in await conn.fetch(
+                           "SELECT DISTINCT profile_id FROM collections "
+                           "WHERE searchable ORDER BY profile_id")]
+    return {"job_ids": job_ids, "state": "queued"}
+
+
+@router.post("/api/model-profiles/{profile_id}/scan")
+async def scan_profile(profile_id: int):
+    """Score what the searchable collections bound to this profile are
+    missing of its models. 409 when no collection is bound to it."""
     async with state.store.acquire() as conn:
-        pid = await _profile_id(conn, req.profile)
-        try:
-            params = await scanning.freeze(conn, pid, force=req.force,
-                                           paths=req.paths)
-        except ValueError as e:
-            raise refuse(400, "profile_has_no_members", str(e)) from None
-        rescan = req.paths is None
-        job_id = await worker.enqueue(
-            conn, "scan", collection=req.collection if rescan else None,
-            path=req.path if rescan else None, params=params,
-            model_profile_id=pid)
+        await _profile_row(conn, profile_id)
+        if not await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM collections "
+                "               WHERE profile_id = $1)", profile_id):
+            raise refuse(409, "profile_unbound",
+                         "no collection is bound to this profile",
+                         profile=profile_id)
+        job_id = await _enqueue_scan(conn, profile_id)
     return {"job_id": job_id, "state": "queued"}
 
 
@@ -199,7 +251,9 @@ class CheckJobRequest(BaseModel):
 
 @router.post("/api/check/jobs")
 async def create_check_job(req: CheckJobRequest):
-    """Ask what the library already has of these items. Returns the job."""
+    """Ask what the library already has of these items. One job per
+    embedding model the collections' profiles use, so vectors of different
+    models are never compared. Returns the jobs."""
     if not req.paths:
         raise refuse(400, "paths_required", "name at least one item")
     for path in req.paths:
@@ -212,14 +266,22 @@ async def create_check_job(req: CheckJobRequest):
             raise refuse(400, "inside_collections",
                          f"{target} is under a configured root; scan it "
                          f"instead", path=str(target))
-    async with state.store.acquire() as conn:
-        try:
-            params = await checking.freeze(conn, req.paths)
-        except ValueError as e:
-            raise refuse(400, "no_embedding_model", str(e)) from None
-        job_id = await worker.enqueue(conn, "check", params=params)
+    async with state.store.acquire() as conn, conn.transaction():
+        by_version: dict[int, dict] = {}
+        for r in await conn.fetch("SELECT DISTINCT profile_id FROM collections "
+                                  "ORDER BY profile_id"):
+            try:
+                params = await checking.freeze(conn, req.paths, r["profile_id"])
+            except ValueError:
+                continue
+            by_version.setdefault(params["version"]["id"], params)
+        if not by_version:
+            raise refuse(400, "no_embedding_model",
+                         "no collection's profile has an embedding model")
+        job_ids = [await worker.enqueue(conn, "check", params=p)
+                   for p in by_version.values()]
     _forget_check_roots()
-    return {"job_id": job_id, "state": "queued", "paths": req.paths}
+    return {"job_ids": job_ids, "state": "queued", "paths": req.paths}
 
 
 _VERDICTS = """
@@ -391,7 +453,7 @@ async def replace_with_check_item(item_id: int, req: ReplaceRequest):
         if dest != kept and await asyncio.to_thread(dest.exists):
             raise refuse(409, "name_taken", f"{dest} already exists",
                          path=str(dest))
-        pid = await _profile_id(conn, None)
+        pid = await _collection_profile(conn, row["collection"])
         try:
             params = await scanning.freeze(conn, pid, force=True)
         except ValueError as e:
@@ -447,13 +509,9 @@ async def reindex_work(path: str = Query(..., description="Folder to redo")):
 
     Every model runs again on freshly chosen samples.
     """
-    _under_a_collection(path)
+    target = _under_a_collection(path)
     async with state.store.acquire() as conn:
-        pid = await _profile_id(conn, None)
-        try:
-            params = await scanning.freeze(conn, pid, force=True)
-        except ValueError as e:
-            raise refuse(400, "profile_has_no_members", str(e)) from None
-        job_id = await worker.enqueue(conn, "scan", path=path, params=params,
-                                      model_profile_id=pid)
+        pid = await _collection_profile(
+            conn, config.collection_for(target).name)
+        job_id = await _enqueue_scan(conn, pid, force=True, path=path)
     return {"job_id": job_id, "state": "queued", "path": path}

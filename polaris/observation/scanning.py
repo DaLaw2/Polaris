@@ -102,10 +102,11 @@ async def freeze(conn, profile_id: int, *, force: bool = False,
     return out
 
 
-async def registered(conn, collection: str | None,
-                     path: str | None) -> tuple[list[str], list[str]]:
+async def registered(conn, collection: str | None, path: str | None,
+                     profile: int) -> tuple[list[str], list[str]]:
     """Work paths and copy paths registered under a collection, a folder,
-    or every searchable collection when neither is named."""
+    or every searchable collection when neither is named, in collections
+    bound to `profile` only."""
     exact = str(Path(path)) if path else None
     prefix = exact.rstrip("\\/") + os.sep if exact else None
     out = []
@@ -115,13 +116,14 @@ async def registered(conn, collection: str | None,
             f"""
             SELECT t.path FROM {table} t
             JOIN collections c ON c.name = t.collection
-            WHERE ($1::text IS NULL OR t.collection = $1)
+            WHERE c.profile_id = $4
+              AND ($1::text IS NULL OR t.collection = $1)
               AND ($2::text IS NULL OR t.path = $2
                    OR left(t.path, length($3)) = $3)
               AND ($1::text IS NOT NULL OR $2::text IS NOT NULL OR c.searchable)
               {present}
             ORDER BY t.path
-            """, collection, exact, prefix)])
+            """, collection, exact, prefix, profile)])
     return out[0], out[1]
 
 
@@ -409,7 +411,8 @@ def job_body(pipeline_factory: PipelineFactory,
             targets = [Path(p) for p in params["paths"]]
         else:
             paths, copies = await registered(conn, job["collection"],
-                                             job["path"])
+                                             job["path"],
+                                             job["model_profile_id"])
             targets = [Path(p) for p in paths]
             gone = [c for c in copies
                     if not await asyncio.to_thread(Path(c).exists)]

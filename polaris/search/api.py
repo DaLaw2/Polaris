@@ -158,6 +158,8 @@ async def search(
         description="Collections to search, comma separated; omit for the "
                     "searchable ones, 'all' for every collection",
     ),
+    profile: int | None = Query(None, description="Model profile whose "
+                                "collections to search; omit for the default"),
 ):
     """Tag-based search. Supports Chinese aliases and entity resolution."""
     await _sync_vocabulary()
@@ -173,7 +175,7 @@ async def search(
 
     results = await state.engine.search_tags(
         resolved_terms, mode=mode, limit=limit,
-        collection=_collection(collection),
+        collection=_collection(collection), profile=profile,
     )
     items = []
     for r in results:
@@ -208,6 +210,8 @@ async def search_faceted(
     copies: bool = Query(False, description="Only works a second path repeats"),
     near: Annotated[float | None, Query(
         ge=0.5, le=1.0, description="With copies: also works this alike")] = None,
+    profile: int | None = Query(None, description="Model profile whose "
+                                "collections to search; omit for the default"),
 ):
     """Multi-dimensional search with facet counts.
 
@@ -232,7 +236,7 @@ async def search_faceted(
     groups = {}
     if copies and near is not None:
         async with state.store.acquire() as conn:
-            groups = await near_groups(conn, near)
+            groups = await near_groups(conn, near, profile)
 
     terms = _split(q)
     resolved = []
@@ -262,6 +266,7 @@ async def search_faceted(
         collection=_collection(collection),
         copies=copies,
         near=list(groups),
+        profile=profile,
     )
 
     items = []
@@ -282,12 +287,9 @@ async def search_faceted(
     }
 
 
-def _sim_filters(artist, series, rating, color_mode, work_type, language):
-    text = {}
-    if artist:
-        text["artist"] = artist
-    if series:
-        text["series"] = series
+def _sim_filters(artist, series, title, rating, color_mode, work_type, language):
+    text = {k: v for k, v in (("artist", artist), ("series", series),
+                              ("title", title)) if v}
     enums = {}
     for k, v in [("rating", rating), ("color_mode", color_mode),
                  ("work_type", work_type), ("language", language)]:
@@ -310,10 +312,14 @@ async def similar(
     color_mode: str = Query(""),
     work_type: str = Query(""),
     language: str = Query(""),
+    title: str = Query(""),
+    profile: int | None = Query(None, description="Model profile whose "
+                                "collections to search; omit for the default"),
 ):
     """Find works with similar visual style, with filters and pagination."""
     await _sync_vocabulary()
-    text, enums = _sim_filters(artist, series, rating, color_mode, work_type, language)
+    text, enums = _sim_filters(artist, series, title, rating, color_mode,
+                               work_type, language)
     data = await state.engine.search_similar(
         reference_path=path,
         embedding_type=embedding,
@@ -323,6 +329,7 @@ async def similar(
         copies=copies,
         text=text,
         enums=enums,
+        profile=profile,
     )
     items = []
     for r in data["results"]:
@@ -348,11 +355,15 @@ async def hybrid(
     color_mode: str = Query(""),
     work_type: str = Query(""),
     language: str = Query(""),
+    title: str = Query(""),
+    profile: int | None = Query(None, description="Model profile whose "
+                                "collections to search; omit for the default"),
 ):
     """Filter by tags, rank by similarity, with filters and pagination."""
     await _sync_vocabulary()
     terms = q.strip().split()
-    text, enums = _sim_filters(artist, series, rating, color_mode, work_type, language)
+    text, enums = _sim_filters(artist, series, title, rating, color_mode,
+                               work_type, language)
     data = await state.engine.search_hybrid(
         tags=terms,
         similar_to=similar_to,
@@ -363,6 +374,7 @@ async def hybrid(
         copies=copies,
         text=text,
         enums=enums,
+        profile=profile,
     )
     items = []
     for r in data["results"]:

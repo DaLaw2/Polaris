@@ -12,7 +12,6 @@ from typing import Protocol
 
 import numpy as np
 
-from polaris import config
 from polaris.models import profiles
 from polaris.shared.db import Store
 
@@ -22,18 +21,25 @@ from .queries import row_to_work, tags_by_work
 LEAD = ""
 
 
-def resolve_collection(collection: str | None) -> list[str] | None:
-    """The collections to search, or None to narrow by none.
+async def scope(conn, collection: str | None,
+                profile: int | None) -> tuple[int | None, list[str], list[str]]:
+    """The profile searched, the collections a search covers, and every
+    collection bound to that profile.
 
-    Always a list, so callers have one shape to bind. LEAD asks the
-    configuration, which answers with everything marked searchable.
+    No profile is the default one. LEAD is the profile's searchable
+    collections, or all of them when none is; None is all of them. Names
+    outside the profile drop out, so naming only those finds nothing.
     """
+    if profile is None:
+        profile = await profiles.profile_for(conn)
+    rows = await conn.fetch(
+        "SELECT name, searchable FROM collections WHERE profile_id = $1 "
+        "ORDER BY ordinal, name", profile)
+    own = [r["name"] for r in rows]
     if collection == LEAD:
-        return config.searchable_collections()
-    if not collection:
-        return None
-    names = [n.strip() for n in collection.split(",") if n.strip()]
-    return names or None
+        return profile, [r["name"] for r in rows if r["searchable"]] or own, own
+    names = {n.strip() for n in (collection or "").split(",") if n.strip()}
+    return profile, [n for n in own if n in names] if names else own, own
 
 
 class TagVocabulary(Protocol):
@@ -57,6 +63,25 @@ class TagVocabulary(Protocol):
 
 FILTER_KINDS = ("language", "rating", "color_mode", "work_type",
                 "artist", "series")
+
+
+LATIN = "0-9A-Za-z\u00c0-\u024f"
+
+
+def name_pattern(value: str) -> str:
+    """A case-insensitive regex for `value` inside a name, taken literally.
+
+    Where its edge is a Latin letter or digit, the neighbour must not be
+    one, so "sen" finds "Suihei Sen" and "原神Sen" but not "Sensei"; CJK
+    has no word breaks and matches anywhere. Runs of spaces match any
+    whitespace.
+    """
+    value = " ".join(value.split())
+    body = re.sub(r"([^\w\s])", r"\\\1", value).replace(" ", r"\s+")
+    latin = re.compile(f"[{LATIN}]")
+    head = f"(^|[^{LATIN}])" if latin.match(value[:1]) else ""
+    tail = f"($|[^{LATIN}])" if latin.match(value[-1:]) else ""
+    return head + body + tail
 
 
 HAS_COPIES = "EXISTS (SELECT 1 FROM work_copies c WHERE c.work_id = w.id)"
@@ -157,7 +182,7 @@ class SearchEngine:
         """
 
     async def _relevance(
-        self, conn, tags: list[str], bind, collection: str | None = None
+        self, conn, tags: list[str], bind, collection: list[str]
     ) -> tuple[str, str]:
         """Build the relevance CTE and ORDER BY for a tag query.
 
@@ -186,29 +211,20 @@ class SearchEngine:
         if not tags:
             return "", ""
 
-        if collection:
-            n_works = await conn.fetchval(
-                "SELECT COUNT(*) FROM work_search "
-                "WHERE collection = ANY($1::text[])",
-                collection
-            ) or 1
-            rows = await conn.fetch(
-                """SELECT et.tag, COUNT(DISTINCT et.work_id) AS df
-                   FROM effective_tags et
-                   JOIN work_search w ON w.id = et.work_id
-                   WHERE et.tag = ANY($1::text[])
-                     AND w.collection = ANY($2::text[])
-                   GROUP BY et.tag""",
-                tags, collection,
-            )
-        else:
-            n_works = await conn.fetchval("SELECT COUNT(*) FROM works") or 1
-            rows = await conn.fetch(
-                """SELECT tag, COUNT(DISTINCT work_id) AS df
-                   FROM effective_tags WHERE tag = ANY($1::text[])
-                   GROUP BY tag""",
-                tags,
-            )
+        n_works = await conn.fetchval(
+            "SELECT COUNT(*) FROM work_search "
+            "WHERE collection = ANY($1::text[])",
+            collection
+        ) or 1
+        rows = await conn.fetch(
+            """SELECT et.tag, COUNT(DISTINCT et.work_id) AS df
+               FROM effective_tags et
+               JOIN work_search w ON w.id = et.work_id
+               WHERE et.tag = ANY($1::text[])
+                 AND w.collection = ANY($2::text[])
+               GROUP BY et.tag""",
+            tags, collection,
+        )
         df = {r["tag"]: r["df"] for r in rows}
 
         weights = [math.log(1 + n_works / (1 + df.get(t, 0))) for t in tags]
@@ -234,6 +250,7 @@ class SearchEngine:
         mode: str = "AND",
         limit: int = 50,
         collection: str | None = LEAD,
+        profile: int | None = None,
     ) -> list[SearchResult]:
         """Search for works matching the given tags.
 
@@ -245,14 +262,15 @@ class SearchEngine:
                 them, which is a deliberate act — the default is the main
                 corpus, so a reference collection stays out of the way
                 until it is asked for by name.
+            profile: Whose collections to search; None for the default.
 
         Returns:
             List of SearchResult sorted by number of matched tags.
         """
-        collection = resolve_collection(collection)
         filters, content_tags = self._parse_query_terms(tags)
 
         async with self.store.acquire() as conn:
+            _, collection, _ = await scope(conn, collection, profile)
 
             conditions = ["TRUE"]
             params: list = []
@@ -261,8 +279,7 @@ class SearchEngine:
                 params.append(value)
                 return f"${len(params)}"
 
-            if collection:
-                conditions.append(
+            conditions.append(
                 f"w.collection = ANY({_bind(collection)}::text[])")
 
             for field_name, value in filters:
@@ -332,22 +349,46 @@ class SearchEngine:
 
     _TEXT_FIELDS = ("artist", "series", "title")
     _ENUM_FIELDS = ("rating", "color_mode", "work_type", "language")
-    _MAPPED_FIELDS = {"artist": "artist", "series": "series"}
+    _TAG_CATEGORIES = {"artist": ("artist",), "series": ("series", "copyright")}
 
     @staticmethod
-    async def _mapped_values(conn, kind: str, like: str) -> list[str]:
-        """Every stored spelling of a concept one of whose terms matches."""
+    async def _spellings(conn, kind: str, value: str) -> list[str]:
+        """The value and every spelling of the concepts it names, lowercased."""
         rows = await conn.fetch(
-            """SELECT DISTINCT lower(v.name) AS name
-               FROM concepts c
-               JOIN term_map t ON t.concept_id = c.id
-               CROSS JOIN LATERAL (VALUES (c.slug), (t.term)) AS v(name)
-               WHERE c.kind = $1
-                 AND EXISTS (SELECT 1 FROM term_map m
-                             WHERE m.concept_id = c.id
-                               AND m.term ILIKE $2)""",
-            kind, like)
-        return [r["name"] for r in rows]
+            """WITH ids AS (
+                   SELECT id FROM concepts WHERE kind = $1 AND lower(slug) = lower($2)
+                   UNION
+                   SELECT t.concept_id FROM term_map t
+                   JOIN concepts c ON c.id = t.concept_id
+                   WHERE c.kind = $1 AND lower(t.term) = lower($2))
+               SELECT lower(slug) AS name FROM concepts WHERE id IN (SELECT id FROM ids)
+               UNION
+               SELECT lower(term) FROM term_map WHERE concept_id IN (SELECT id FROM ids)""",
+            kind, value)
+        return sorted({value.lower(), *(r["name"] for r in rows)})
+
+    async def _text_conditions(self, conn, text, _bind) -> list[str]:
+        """WHERE fragments for the metadata text filters.
+
+        An artist or series is one identity: the value matches a work whose
+        own column, or any artist (series) it was tagged or claimed with, is
+        the value or another spelling of the same concept. Nothing partial,
+        so "SeN" never finds "Musenmai". The title is a name: a Latin word
+        only matches whole, so "sen" finds "Suihei Sen" but not "Sensei";
+        CJK has no word breaks and matches as a substring.
+        """
+        out = []
+        for field, value in text.items():
+            if field == "title":
+                out.append(f"w.title ~* {_bind(name_pattern(value))}")
+                continue
+            names = _bind(await self._spellings(conn, field, value))
+            cats = _bind(list(self._TAG_CATEGORIES[field]))
+            out.append(f"(lower(w.{field}) = ANY({names}::text[])"
+                       f" OR EXISTS (SELECT 1 FROM effective_tags et"
+                       f" WHERE et.work_id = w.id AND et.category = ANY({cats}::text[])"
+                       f" AND lower(et.tag) = ANY({names}::text[])))")
+        return out
 
     async def search_faceted(
         self,
@@ -365,6 +406,7 @@ class SearchEngine:
         collection: str | None = LEAD,
         copies: bool = False,
         near: list[int] | None = None,
+        profile: int | None = None,
     ) -> dict:
         """Search across every dimension at once, with facet counts.
 
@@ -382,24 +424,27 @@ class SearchEngine:
             enums: Exact multi-value filters (see _ENUM_FIELDS).
             mode: "AND" (every tag) or "OR" (any tag) for `tags`.
             sort: relevance | newest | oldest | title | pages.
-            collection: Which collection to search; `None` for all. The
-                facet counts follow it, so browsing never offers a value
-                that belongs to a collection the results cannot contain.
+            collection: Which collection to search; `None` for all of the
+                profile's. The facet counts follow it, so browsing never
+                offers a value that belongs to a collection the results
+                cannot contain; the collection facet lists the profile's.
             copies: Only works a second path repeats. The facet counts
                 follow it too.
             near: With `copies`, these works count too: the leaders of
                 near-duplicate groups.
+            profile: Whose collections to search; None for the default.
 
         Returns:
             {"results": [SearchResult], "total": int, "facets": {...}}
         """
-        collection = resolve_collection(collection)
+        async with self.store.acquire() as conn:
+            _, collection, own = await scope(conn, collection, profile)
         tags = self._resolve([t for t in (tags or []) if t])
         exclude_tags = self._resolve([t for t in (exclude_tags or []) if t])
         category_tags = {k: [v for v in vs if v]
                          for k, vs in (category_tags or {}).items() if vs}
-        text = {k: v for k, v in (text or {}).items()
-                if v and k in self._TEXT_FIELDS}
+        text = {k: v.strip() for k, v in (text or {}).items()
+                if v and v.strip() and k in self._TEXT_FIELDS}
         enums = {k: [v for v in vs if v]
                  for k, vs in (enums or {}).items() if k in self._ENUM_FIELDS and vs}
 
@@ -416,12 +461,8 @@ class SearchEngine:
             params.append(value)
             return f"${len(params)}"
 
-        collection_slot = None
-        if collection:
-            collection_slot = len(params)
-            off = _bind(False)
-            conditions.append(
-                f"({off} OR w.collection = ANY({_bind(collection)}::text[]))")
+        collection_slot = len(params)
+        conditions.append(f"w.collection = ANY({_bind(collection)}::text[])")
 
         if copies:
             conditions.append(
@@ -434,22 +475,16 @@ class SearchEngine:
         if tags:
             if mode.upper() == "OR":
                 flat = [t for group in expanded for t in group]
-                like_pats = [f"%{t.replace('_', ' ')}%" for t in tags]
                 conditions.append(f"""
-                    (EXISTS (SELECT 1 FROM effective_tags et
-                             WHERE et.work_id = w.id AND et.tag = ANY({_bind(flat)}::text[]))
-                     OR w.folder_name ILIKE ANY({_bind(like_pats)}::text[])
-                     OR w.title ILIKE ANY({_bind(like_pats)}::text[]))
+                    EXISTS (SELECT 1 FROM effective_tags et
+                            WHERE et.work_id = w.id AND et.tag = ANY({_bind(flat)}::text[]))
                 """)
             else:
-                for tag, group in zip(tags, expanded):
-                    like = _bind(f"%{tag.replace('_', ' ')}%")
+                for group in expanded:
                     conditions.append(f"""
-                        (EXISTS (SELECT 1 FROM effective_tags et
-                                 WHERE et.work_id = w.id
-                                   AND et.tag = ANY({_bind(group)}::text[]))
-                         OR w.folder_name ILIKE {like}
-                         OR w.title ILIKE {like})
+                        EXISTS (SELECT 1 FROM effective_tags et
+                                WHERE et.work_id = w.id
+                                  AND et.tag = ANY({_bind(group)}::text[]))
                     """)
 
         for category, values in category_tags.items():
@@ -473,17 +508,7 @@ class SearchEngine:
             rank_tags.extend(t for v in values for t in self._expand(v))
 
         async with self.store.acquire() as conn:
-            for field, value in text.items():
-                like = f"%{value}%"
-                kind = self._MAPPED_FIELDS.get(field)
-                names = (await self._mapped_values(conn, kind, like)
-                         if kind else [])
-                if names:
-                    conditions.append(
-                        f"(w.{field} ILIKE {_bind(like)}"
-                        f" OR lower(w.{field}) = ANY({_bind(names)}::text[]))")
-                else:
-                    conditions.append(f"w.{field} ILIKE {_bind(like)}")
+            conditions += await self._text_conditions(conn, text, _bind)
 
             where = " AND ".join(conditions)
 
@@ -533,16 +558,15 @@ class SearchEngine:
             facets = {}
             if with_facets:
                 facets = await self._facets(conn, where, where_params)
-                scope = list(where_params)
-                if collection_slot is not None:
-                    scope[collection_slot] = True
+                scope_params = list(where_params)
+                scope_params[collection_slot] = own
                 facets["collection"] = [
                     {"value": r["value"], "count": r["count"]}
                     for r in await conn.fetch(
                         f"SELECT w.collection AS value, COUNT(*) AS count "
                         f"FROM works_effective w WHERE {where} "
                         f"GROUP BY w.collection "
-                        f"ORDER BY count DESC, value ASC", *scope)]
+                        f"ORDER BY count DESC, value ASC", *scope_params)]
 
         return {"results": results, "total": total or 0, "facets": facets}
 
@@ -642,21 +666,11 @@ class SearchEngine:
         conditions = []
         enums = {k: [v for v in vs if v]
                  for k, vs in (enums or {}).items() if k in self._ENUM_FIELDS and vs}
-        text = {k: v for k, v in (text or {}).items()
-                if v and k in self._TEXT_FIELDS}
+        text = {k: v.strip() for k, v in (text or {}).items()
+                if v and v.strip() and k in self._TEXT_FIELDS}
         for field, values in enums.items():
             conditions.append(f"w.{field} = ANY({_bind(values)}::text[])")
-        for field, value in text.items():
-            like = f"%{value}%"
-            kind = self._MAPPED_FIELDS.get(field)
-            names = (await self._mapped_values(conn, kind, like)
-                     if kind else [])
-            if names:
-                conditions.append(
-                    f"(w.{field} ILIKE {_bind(like)}"
-                    f" OR lower(w.{field}) = ANY({_bind(names)}::text[]))")
-            else:
-                conditions.append(f"w.{field} ILIKE {_bind(like)}")
+        conditions += await self._text_conditions(conn, text, _bind)
         return conditions
 
     async def search_similar(
@@ -670,22 +684,25 @@ class SearchEngine:
         copies: bool = False,
         text: dict[str, str] | None = None,
         enums: dict[str, list[str]] | None = None,
+        profile: int | None = None,
     ) -> dict:
-        """Find works similar to a reference work by embedding distance.
+        """Find works similar to a reference work by embedding distance,
+        in the profile's embedding. A reference outside the profile finds
+        nothing: its vector is not comparable.
 
         Returns:
             {"results": [SearchResult], "total": int}
         """
-        collection = resolve_collection(collection)
         async with self.store.acquire() as conn:
-
-            version = await profiles.embedding_version(conn)
+            profile, collection, _ = await scope(conn, collection, profile)
+            version = await profiles.embedding_version(conn, profile)
             if version is None:
                 return {"results": [], "total": 0}
             if reference_embedding is not None:
                 emb = np.array(reference_embedding, dtype=np.float32)
             elif reference_path:
-                found = await self._reference(conn, reference_path, version)
+                found = await self._reference(
+                    conn, reference_path, version, profile)
                 if found is None:
                     return {"results": [], "total": 0}
                 _, emb = found
@@ -705,7 +722,7 @@ class SearchEngine:
             extra_sql = (" AND " + " AND ".join(extra)) if extra else ""
 
             where = (f"{dim_cond}"
-                     f" AND ($2::text[] IS NULL OR w.collection = ANY($2::text[]))"
+                     f" AND w.collection = ANY($2::text[])"
                      f" AND (NOT $3 OR {HAS_COPIES}){extra_sql}")
 
             total = await conn.fetchval(f"""
@@ -737,15 +754,17 @@ class SearchEngine:
             return {"results": results, "total": total or 0}
 
     @staticmethod
-    async def _reference(conn, path: str, version: int):
+    async def _reference(conn, path: str, version: int, profile: int):
         """A work's id and vector under this model version, by any path it
-        has answered to."""
+        has answered to; None unless its collection is bound to `profile`."""
         row = await conn.fetchrow(
             "SELECT v.work_id, v.vec FROM derived.work_vectors v "
+            "JOIN work_identity i ON i.id = v.work_id "
+            "JOIN collections c ON c.name = i.collection AND c.profile_id = $3 "
             "WHERE v.model_version_id = $2 AND v.work_id = ("
             "  SELECT work_id FROM work_paths WHERE path = $1 "
             "  ORDER BY present DESC, last_seen DESC LIMIT 1)",
-            path, version)
+            path, version, profile)
         if row is None:
             return None
         return row["work_id"], np.array(row["vec"].to_list(), dtype=np.float32)
@@ -762,23 +781,27 @@ class SearchEngine:
         copies: bool = False,
         text: dict[str, str] | None = None,
         enums: dict[str, list[str]] | None = None,
+        profile: int | None = None,
     ) -> dict:
-        """Filter by tags + metadata, rank by similarity.
+        """Filter by tags + metadata, rank by similarity in the profile's
+        embedding. A reference outside the profile ranks nothing, as if
+        it had no vector.
 
         Returns:
             {"results": [SearchResult], "total": int}
         """
-        collection = resolve_collection(collection)
         filters, content_tags = self._parse_query_terms(tags)
 
         async with self.store.acquire() as conn:
+            profile, collection, _ = await scope(conn, collection, profile)
 
             emb = None
-            version = await profiles.embedding_version(conn)
+            version = await profiles.embedding_version(conn, profile)
             if version is not None and similar_embedding:
                 emb = np.array(similar_embedding, dtype=np.float32)
             elif version is not None and similar_to:
-                found = await self._reference(conn, similar_to, version)
+                found = await self._reference(
+                    conn, similar_to, version, profile)
                 if found is not None:
                     emb = found[1]
 
@@ -789,8 +812,7 @@ class SearchEngine:
                 params.append(value)
                 return f"${len(params)}"
 
-            if collection:
-                conditions.append(
+            conditions.append(
                 f"w.collection = ANY({_bind(collection)}::text[])")
             if copies:
                 conditions.append(HAS_COPIES)
@@ -885,7 +907,6 @@ class SearchEngine:
         Returns:
             List of matching SearchResult.
         """
-        collection = resolve_collection(collection)
         terms = query.strip().split()
         return await self.search_tags(
             terms, mode="AND", limit=top_k, collection=collection)

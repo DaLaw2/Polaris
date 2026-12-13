@@ -96,23 +96,31 @@ CREATE TABLE IF NOT EXISTS derived.work_search (
     analyzed_at  TIMESTAMPTZ,
     PRIMARY KEY (profile_id, id)
 );
+CREATE INDEX IF NOT EXISTS idx_work_search_collection
+    ON derived.work_search (collection, profile_id);
 """
 
 
 VIEWS_SQL = """
 CREATE OR REPLACE VIEW work_tags AS
-SELECT work_id, category, tag, freq_ratio, avg_score
-FROM derived.work_tags WHERE profile_id = (SELECT active_profile_id());
+SELECT t.work_id, t.category, t.tag, t.freq_ratio, t.avg_score
+FROM derived.work_tags t
+JOIN derived.work_search ws ON ws.profile_id = t.profile_id AND ws.id = t.work_id
+JOIN collections c ON c.name = ws.collection AND c.profile_id = ws.profile_id;
 
 CREATE OR REPLACE VIEW work_model_claims AS
-SELECT work_id, field, concept_id
-FROM derived.work_model_claims WHERE profile_id = (SELECT active_profile_id());
+SELECT m.work_id, m.field, m.concept_id
+FROM derived.work_model_claims m
+JOIN derived.work_search ws ON ws.profile_id = m.profile_id AND ws.id = m.work_id
+JOIN collections c ON c.name = ws.collection AND c.profile_id = ws.profile_id;
 
 CREATE OR REPLACE VIEW work_search AS
-SELECT id, run_id, folder_path, folder_name, collection, title, artist, series,
-       language, rating, color_mode, work_type, total_images, has_video,
-       duration_s, analyzed_at
-FROM derived.work_search WHERE profile_id = (SELECT active_profile_id());
+SELECT ws.id, ws.run_id, ws.folder_path, ws.folder_name, ws.collection,
+       ws.title, ws.artist, ws.series, ws.language, ws.rating, ws.color_mode,
+       ws.work_type, ws.total_images, ws.has_video, ws.duration_s,
+       ws.analyzed_at
+FROM derived.work_search ws
+JOIN collections c ON c.name = ws.collection AND c.profile_id = ws.profile_id;
 
 CREATE OR REPLACE VIEW work_all_claims AS
 SELECT c.work_id, c.field, c.concept_id, c.negated, 2 AS priority,
@@ -392,6 +400,7 @@ $fn$;
 
 CREATE OR REPLACE FUNCTION derive_profile(p_profile SMALLINT, p_ids INTEGER[])
 RETURNS VOID LANGUAGE plpgsql SET enable_nestloop = off AS $fn$
+DECLARE v_mine INTEGER[];
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM model_profiles
                    WHERE id = p_profile AND maintained) THEN
@@ -399,9 +408,21 @@ BEGIN
     END IF;
     PERFORM 1 FROM works WHERE id = ANY(p_ids) ORDER BY id FOR NO KEY UPDATE;
 
-    DELETE FROM derived.work_search ws
-    WHERE ws.profile_id = p_profile AND ws.id = ANY(p_ids)
-      AND NOT EXISTS (SELECT 1 FROM works w WHERE w.id = ws.id);
+    SELECT COALESCE(array_agg(i.id), '{}') INTO v_mine
+    FROM work_identity i
+    JOIN collections c ON c.name = i.collection
+    WHERE i.id = ANY(p_ids) AND c.profile_id = p_profile;
+
+    DELETE FROM derived.work_tags
+    WHERE profile_id = p_profile AND work_id = ANY(p_ids)
+      AND NOT work_id = ANY(v_mine);
+    DELETE FROM derived.work_model_claims
+    WHERE profile_id = p_profile AND work_id = ANY(p_ids)
+      AND NOT work_id = ANY(v_mine);
+    DELETE FROM derived.work_search
+    WHERE profile_id = p_profile AND id = ANY(p_ids)
+      AND NOT id = ANY(v_mine);
+    p_ids := v_mine;
 
     INSERT INTO derived.work_search (profile_id, id, run_id)
     SELECT p_profile, w.id, ev.run_id
@@ -669,11 +690,21 @@ $fn$;
 
 CREATE OR REPLACE FUNCTION derive_works(p_ids INTEGER[]) RETURNS VOID
 LANGUAGE plpgsql AS $fn$
-DECLARE p SMALLINT;
+DECLARE p SMALLINT; ids INTEGER[];
 BEGIN
     PERFORM 1 FROM works WHERE id = ANY(p_ids) ORDER BY id FOR NO KEY UPDATE;
-    FOR p IN SELECT id FROM model_profiles WHERE maintained ORDER BY id LOOP
-        PERFORM derive_profile(p, p_ids);
+    FOR p, ids IN
+        SELECT x.profile_id, array_agg(x.id ORDER BY x.id)
+        FROM (SELECT c.profile_id, i.id
+              FROM work_identity i
+              JOIN collections c ON c.name = i.collection
+              WHERE i.id = ANY(p_ids)
+              UNION
+              SELECT profile_id, id FROM derived.work_search
+              WHERE id = ANY(p_ids)) x
+        GROUP BY x.profile_id ORDER BY x.profile_id
+    LOOP
+        PERFORM derive_profile(p, ids);
     END LOOP;
 END
 $fn$;

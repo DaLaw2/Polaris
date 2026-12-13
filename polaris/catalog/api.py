@@ -13,17 +13,22 @@ from pydantic import BaseModel
 
 from polaris import config, state
 from polaris.catalog import identity, trash
+from polaris.jobs import worker
+from polaris.models import profiles
+from polaris.observation import scanning
 from polaris.shared.errors import refuse
 
 router = APIRouter()
 
 
 class CollectionRequest(BaseModel):
-    """Where a root is and how it should be treated. `name` is the path."""
+    """Where a root is and how it should be treated. `name` is the path.
+    `profile` is the model profile a new collection is bound to."""
 
     root: str
     searchable: bool = True
     ordinal: int | None = None
+    profile: int | None = None
 
 
 class CollectionCreate(CollectionRequest):
@@ -38,6 +43,7 @@ class CollectionEdit(BaseModel):
     name: str | None = None
     searchable: bool | None = None
     ordinal: int | None = None
+    profile: int | None = None
 
 
 class RelocateRequest(BaseModel):
@@ -74,6 +80,18 @@ def _directory(path: str) -> Path:
     return root.resolve()
 
 
+async def _bound_profile(conn, profile: int | None) -> int:
+    """The profile a new collection is bound to: the one named, else the
+    default; 409 unless it is maintained."""
+    pid = profile if profile is not None else await profiles.profile_for(conn)
+    if not await conn.fetchval(
+            "SELECT maintained FROM model_profiles WHERE id = $1", pid):
+        raise refuse(409, "profile_not_maintained",
+                     "a collection is bound only to a maintained profile",
+                     profile=pid)
+    return pid
+
+
 async def _root_of(conn, name: str) -> str:
     root = await conn.fetchval(
         "SELECT root FROM collections WHERE name = $1", name)
@@ -98,7 +116,7 @@ async def list_collections():
     """
     async with state.store.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT c.name, c.root, c.searchable, c.ordinal, "
+            "SELECT c.name, c.root, c.searchable, c.ordinal, c.profile_id, "
             "       (SELECT COUNT(DISTINCT p.work_id) FROM work_paths p "
             "        WHERE p.collection = c.name AND p.present) AS works "
             "FROM collections c ORDER BY c.ordinal, c.name")
@@ -110,6 +128,7 @@ async def list_collections():
             "works": r["works"],
             "searchable": r["searchable"],
             "ordinal": r["ordinal"],
+            "profile_id": r["profile_id"],
             "default": r["name"] in lead,
         }
         for r in rows
@@ -124,17 +143,20 @@ async def create_collection(req: CollectionCreate):
         raise refuse(400, "name_required", "name the collection")
     root = _directory(req.root)
     async with state.store.acquire() as conn:
+        pid = await _bound_profile(conn, req.profile)
         ordinal = await conn.fetchval(
-            "INSERT INTO collections (name, root, searchable, ordinal) "
+            "INSERT INTO collections (name, root, searchable, ordinal, "
+            "                         profile_id) "
             "VALUES ($1, $2, $3, COALESCE($4, "
-            "        (SELECT MAX(ordinal) + 1 FROM collections), 0)) "
+            "        (SELECT MAX(ordinal) + 1 FROM collections), 0), $5) "
             "ON CONFLICT (name) DO NOTHING RETURNING ordinal",
-            name, str(root), req.searchable, req.ordinal)
+            name, str(root), req.searchable, req.ordinal, pid)
         if ordinal is None:
             raise refuse(409, "collection_exists",
                          f"a collection named {name!r} exists", name=name)
         await config.load_collections(conn)
-    return {"name": name, "root": str(root), "ordinal": ordinal}
+    return {"name": name, "root": str(root), "ordinal": ordinal,
+            "profile_id": pid}
 
 
 @router.put("/api/collections/{name}")
@@ -162,29 +184,38 @@ async def put_collection(name: str, req: CollectionRequest):
                 "                 WHERE name = $1), "
                 "                (SELECT MAX(ordinal) + 1 FROM collections), "
                 "                0)", name)
+        pid = await conn.fetchval(
+            "SELECT profile_id FROM collections WHERE name = $1", name)
+        if pid is None:
+            pid = await _bound_profile(conn, req.profile)
         await conn.execute(
             """
-            INSERT INTO collections (name, root, searchable, ordinal)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO collections (name, root, searchable, ordinal,
+                                     profile_id)
+            VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT (name) DO UPDATE SET
                 searchable = EXCLUDED.searchable, ordinal = EXCLUDED.ordinal
             """,
-            name, was or str(root), req.searchable, ordinal)
+            name, was or str(root), req.searchable, ordinal, pid)
         await config.load_collections(conn)
     return {"name": name, "root": was or str(root), "ordinal": ordinal}
 
 
 @router.patch("/api/collections/{name}")
 async def edit_collection(name: str, req: CollectionEdit):
-    """Rename a collection, flag it searchable or not, or move it in order.
+    """Rename a collection, flag it searchable or not, move it in order, or
+    bind it to another model profile.
 
     A rename is one UPDATE: the foreign keys cascade it to every path and
     copy. The name copied into derived rows and job history follows in the
-    same transaction.
+    same transaction. A new profile must be maintained and have models; it
+    queues a scan for the scores the collection lacks under it and a
+    re-derive of its works under both profiles, which drops the old rows.
     """
     to = name if req.name is None else req.name.strip()
     if not to:
         raise refuse(400, "name_required", "name the collection")
+    job_ids = []
     async with state.store.acquire() as conn:
         async with conn.transaction():
             await _root_of(conn, name)
@@ -192,19 +223,41 @@ async def edit_collection(name: str, req: CollectionEdit):
                     "SELECT 1 FROM collections WHERE name = $1", to):
                 raise refuse(409, "collection_exists",
                              f"a collection named {to!r} exists", name=to)
+            was = await conn.fetchval(
+                "SELECT profile_id FROM collections WHERE name = $1", name)
+            rebind = req.profile is not None and req.profile != was
+            if rebind:
+                await _bound_profile(conn, req.profile)
+                try:
+                    params = await scanning.freeze(conn, req.profile)
+                except ValueError as e:
+                    raise refuse(400, "profile_has_no_members",
+                                 str(e)) from None
             row = await conn.fetchrow(
                 "UPDATE collections SET name = $2, "
                 "    searchable = COALESCE($3, searchable), "
-                "    ordinal = COALESCE($4, ordinal) "
-                "WHERE name = $1 RETURNING name, root, searchable, ordinal",
-                name, to, req.searchable, req.ordinal)
+                "    ordinal = COALESCE($4, ordinal), "
+                "    profile_id = COALESCE($5, profile_id) "
+                "WHERE name = $1 "
+                "RETURNING name, root, searchable, ordinal, profile_id",
+                name, to, req.searchable, req.ordinal, req.profile)
             if to != name:
                 for table in ("derived.work_search", "scan_jobs"):
                     await conn.execute(
                         f"UPDATE {table} SET collection = $2 "
                         f"WHERE collection = $1", name, to)
+            if rebind:
+                job_ids.append(await worker.enqueue(
+                    conn, "scan", collection=to, params=params,
+                    model_profile_id=req.profile))
+                works = [r["id"] for r in await conn.fetch(
+                    "SELECT id FROM work_identity WHERE collection = $1", to)]
+                if works:
+                    for pid in (was, req.profile):
+                        job_ids.append(
+                            await worker.enqueue_derive(conn, pid, works))
         await config.load_collections(conn)
-    return dict(row)
+    return {**dict(row), "job_ids": job_ids}
 
 
 async def _relocation(conn, name: str, path: str) -> tuple[str, Path]:

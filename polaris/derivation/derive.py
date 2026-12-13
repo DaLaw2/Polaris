@@ -32,8 +32,9 @@ async def materialize_vectors(conn, work_ids,
 
 
 async def derive_works(conn, work_ids) -> None:
-    """Recompute every derived row of these works for every maintained
-    profile, inside the caller's transaction when there is one."""
+    """Recompute these works under the profile of their collection, and drop
+    what any other profile holds of them, inside the caller's transaction
+    when there is one."""
     ids = sorted({int(i) for i in work_ids if i is not None})
     if ids:
         await conn.execute("SELECT derive_works($1::int[])", ids)
@@ -42,13 +43,23 @@ async def derive_works(conn, work_ids) -> None:
 async def refresh_derived(conn, profile: int | None = None, batch: int = 200,
                           on_batch=None, work_ids=None) -> int:
     """Recompute the derived rows of every work, or of `work_ids`, one batch
-    per transaction, for one profile or every maintained one.
+    per transaction: under each work's own profile, or for `profile` only,
+    over the works its collections hold and the ones it still has rows of.
 
     Returns how many works were recomputed.
     """
     ids = [r["id"] for r in await conn.fetch(
-        "SELECT id FROM works WHERE $1::int[] IS NULL OR id = ANY($1::int[]) "
-        "ORDER BY id", None if work_ids is None else list(work_ids))]
+        """
+        SELECT w.id FROM works w
+        WHERE ($1::int[] IS NULL OR w.id = ANY($1::int[]))
+          AND ($2::smallint IS NULL
+               OR EXISTS (SELECT 1 FROM work_identity i
+                          JOIN collections c ON c.name = i.collection
+                          WHERE i.id = w.id AND c.profile_id = $2)
+               OR EXISTS (SELECT 1 FROM derived.work_search ws
+                          WHERE ws.profile_id = $2 AND ws.id = w.id))
+        ORDER BY w.id
+        """, None if work_ids is None else list(work_ids), profile)]
     if on_batch is not None:
         await on_batch(0, len(ids))
     for i in range(0, len(ids), batch):
@@ -66,14 +77,14 @@ async def refresh_derived(conn, profile: int | None = None, batch: int = 200,
 
 
 async def works_naming(conn, terms) -> list[int]:
-    """Works any profile tagged with these strings, or a person claimed
-    a concept spelled this way."""
+    """Works their own profile tagged with these strings, or a person
+    claimed a concept spelled this way."""
     wanted = sorted({t.lower() for t in terms if t})
     if not wanted:
         return []
     rows = await conn.fetch(
         """
-        SELECT DISTINCT work_id FROM derived.work_tags
+        SELECT DISTINCT work_id FROM work_tags
         WHERE lower(tag) = ANY($1::text[])
         UNION
         SELECT c.work_id FROM work_claims c

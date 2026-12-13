@@ -5,6 +5,7 @@ from pydantic import BaseModel
 
 from polaris import state
 from polaris.jobs import worker
+from polaris.models import profiles
 from polaris.shared import tuning
 from polaris.shared.errors import refuse
 
@@ -36,11 +37,12 @@ def _param_view(r) -> dict:
 
 
 async def _profile(conn, profile: int | None) -> tuple[int, bool]:
-    """The profile asked for, or the active one, and whether it is kept
+    """The profile asked for, else the default one, and whether it is kept
     derived."""
+    if profile is None:
+        profile = await profiles.profile_for(conn)
     row = await conn.fetchrow(
-        "SELECT id, maintained FROM model_profiles "
-        "WHERE id = COALESCE($1::smallint, active_profile_id())", profile)
+        "SELECT id, maintained FROM model_profiles WHERE id = $1", profile)
     if row is None:
         raise refuse(404, "profile_not_found", "no such model profile",
                      profile=profile)
@@ -50,7 +52,7 @@ async def _profile(conn, profile: int | None) -> tuple[int, bool]:
 @router.get("/api/params")
 async def list_params(profile: int | None = None):
     """Every tunable number: the installation's, and one model profile's,
-    the active one unless `profile` names another. `adjusted` compares with
+    the default one unless `profile` names another. `adjusted` compares with
     what this build ships; `effect` says when a change is felt."""
     async with state.store.acquire() as conn:
         pid, _ = await _profile(conn, profile)

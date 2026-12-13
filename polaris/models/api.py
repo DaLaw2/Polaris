@@ -30,7 +30,6 @@ class ProfileEdit(BaseModel):
 
     name: str | None = None
     maintained: bool | None = None
-    active: bool | None = None
 
 
 class RoleRequest(BaseModel):
@@ -63,9 +62,14 @@ class BuildRequest(BaseModel):
 
 
 _PROFILES_SQL = """
-    SELECT p.id, p.name, p.active, p.maintained,
+    SELECT p.id, p.name, p.maintained,
+           ARRAY(SELECT c.name FROM collections c WHERE c.profile_id = p.id
+                 ORDER BY c.ordinal, c.name) AS collections,
            (SELECT COUNT(*) FROM derived.work_search d
             WHERE d.profile_id = p.id) AS works,
+           (SELECT COUNT(*) FROM work_identity i
+            JOIN collections c ON c.name = i.collection
+            WHERE c.profile_id = p.id) AS expected,
            (SELECT j.id FROM scan_jobs j
             WHERE j.kind = 'derive' AND j.model_profile_id = p.id
               AND j.state IN ('queued', 'running')
@@ -364,8 +368,8 @@ async def delete_model_version(version_id: int):
 
 @router.get("/api/model-profiles")
 async def list_model_profiles():
-    """Every model profile: which one is active, its members and their
-    roles, how much it has derived, and whether a derive is pending."""
+    """Every model profile: the collections bound to it, its members and
+    their roles, how much it has derived, and whether a derive is pending."""
     async with state.store.acquire() as conn:
         rows = await conn.fetch(f"{_PROFILES_SQL} ORDER BY p.id")
         works = await conn.fetchval("SELECT COUNT(*) FROM works")
@@ -416,8 +420,9 @@ async def explain_tag(profile_id: int, tag: str):
 
 @router.get("/api/model-profiles/{profile_id}/coverage")
 async def profile_coverage(profile_id: int):
-    """Per member, how many works already hold its scores, over the works a
-    scan of every searchable collection reaches and over the rest."""
+    """Per member, how many works of the collections bound to this profile
+    already hold its scores, over the searchable ones a scan of the profile
+    reaches and over the rest."""
     async with state.store.acquire() as conn:
         await _profile_row(conn, profile_id)
         rows = await conn.fetch(
@@ -425,7 +430,7 @@ async def profile_coverage(profile_id: int):
             WITH live AS (
                 SELECT p.work_id, c.searchable
                 FROM work_paths p JOIN collections c ON c.name = p.collection
-                WHERE p.present
+                WHERE p.present AND c.profile_id = $1
             )
             SELECT v.backend, m.model_version_id,
                    COUNT(*) FILTER (WHERE l.searchable) AS searchable_works,
@@ -508,21 +513,17 @@ async def create_model_profile(req: ProfileRequest):
 
 @router.patch("/api/model-profiles/{profile_id}")
 async def edit_model_profile(profile_id: int, req: ProfileEdit):
-    """Rename a profile, maintain it, or make it the one every read sees.
+    """Rename a profile, or maintain it.
 
-    Activation clears the old row and sets the new one inside one
-    transaction: the index that allows a single active profile cannot be
-    deferred, so the two states never overlap. A profile that has not
-    derived every work is refused -- switching to it would hide the works
-    it has not reached yet. Leaving a profile unmaintained drops what it
-    derived and cancels its derive jobs, so nothing stale is left to
-    switch to; a batch still running cleans up after itself instead of
-    holding this request.
+    A profile a collection is bound to stays maintained. Leaving a profile
+    unmaintained drops what it derived and cancels its derive jobs; a
+    batch still running cleans up after itself instead of holding this
+    request.
     """
     async with state.store.acquire() as conn:
         async with conn.transaction():
             row = await conn.fetchrow(
-                "SELECT id, name, active, maintained FROM model_profiles "
+                "SELECT id, name, maintained FROM model_profiles "
                 "WHERE id = $1 FOR NO KEY UPDATE", profile_id)
             if row is None:
                 raise refuse(404, "profile_not_found", "no such model profile")
@@ -531,41 +532,13 @@ async def edit_model_profile(profile_id: int, req: ProfileEdit):
                     "SELECT 1 FROM model_profiles WHERE name = $1", name):
                 raise refuse(409, "profile_exists",
                              f"a profile named {name!r} exists", name=name)
-            active = row["active"] if req.active is None else req.active
             maintained = (row["maintained"] if req.maintained is None
                           else req.maintained)
-            if row["active"] and not active:
-                raise refuse(409, "profile_active_required",
-                             "activate another profile instead; every read "
-                             "needs one")
-            if active and not maintained:
-                raise refuse(409, "profile_active_maintained",
-                             "the active profile is always maintained")
-            if active and not row["active"]:
-                embeddings = await conn.fetchval(
-                    "SELECT COUNT(*) FROM model_profile_roles "
-                    "WHERE profile_id = $1 AND role = 'embedding'", profile_id)
-                if embeddings != 1:
-                    raise refuse(
-                        409, "profile_needs_embedding",
-                        f"{name} has {embeddings} embedding models; an active "
-                        f"profile needs exactly one", count=embeddings)
-                derived, works = await conn.fetchrow(
-                    "SELECT (SELECT COUNT(*) FROM derived.work_search "
-                    "        WHERE profile_id = $1), "
-                    "       (SELECT COUNT(*) FROM works)", profile_id)
-                if derived < works:
-                    raise refuse(
-                        409, "profile_not_derived",
-                        f"{name} has derived {derived:,} of {works:,} "
-                        f"works; wait for its derive job",
-                        derived=derived, works=works)
-                await conn.execute(
-                    "UPDATE model_profiles SET active = FALSE WHERE active")
+            if not maintained:
+                await _refuse_bound(conn, profile_id, name)
             await conn.execute(
-                "UPDATE model_profiles SET name = $2, maintained = $3, "
-                "active = $4 WHERE id = $1",
-                profile_id, name, maintained, active)
+                "UPDATE model_profiles SET name = $2, maintained = $3 "
+                "WHERE id = $1", profile_id, name, maintained)
             if row["maintained"] and not maintained:
                 running = False
                 for job in await conn.fetch(
@@ -579,26 +552,25 @@ async def edit_model_profile(profile_id: int, req: ProfileEdit):
             queued = (await worker.enqueue_derive(conn, profile_id)
                       if maintained and not row["maintained"] else None)
     return {"id": profile_id, "name": name, "maintained": maintained,
-            "active": active, "deriving": queued}
+            "deriving": queued}
 
 
 @router.delete("/api/model-profiles/{profile_id}")
 async def delete_model_profile(profile_id: int):
     """Forget a profile and everything derived for it.
 
-    Refused while a queued or running job still needs it. Finished jobs
-    keep their history and lose only the name of the profile.
+    Refused while a collection is bound to it or a queued or running job
+    still needs it. Finished jobs keep their history and lose only the
+    name of the profile.
     """
     async with state.store.acquire() as conn:
         async with conn.transaction():
             row = await conn.fetchrow(
-                "SELECT name, active FROM model_profiles WHERE id = $1 "
+                "SELECT name FROM model_profiles WHERE id = $1 "
                 "FOR UPDATE", profile_id)
             if row is None:
                 raise refuse(404, "profile_not_found", "no such model profile")
-            if row["active"]:
-                raise refuse(409, "profile_is_active",
-                             f"{row['name']} is active; activate another first")
+            await _refuse_bound(conn, profile_id, row["name"])
             jobs = await conn.fetchval(
                 "SELECT COUNT(*) FROM scan_jobs WHERE model_profile_id = $1 "
                 "AND state IN ('queued', 'running')", profile_id)
@@ -697,9 +669,18 @@ async def delete_model_profile_member(profile_id: int, backend: str):
             "deriving": deriving}
 
 
-async def _profile_id(conn, name: str | None) -> int:
-    if name is None:
-        return await conn.fetchval("SELECT active_profile_id()")
+async def _refuse_bound(conn, profile_id: int, name: str) -> None:
+    """409 if any collection is bound to this profile."""
+    bound = [r["name"] for r in await conn.fetch(
+        "SELECT name FROM collections WHERE profile_id = $1 "
+        "ORDER BY ordinal, name", profile_id)]
+    if bound:
+        raise refuse(409, "profile_bound",
+                     f"{name} is bound to {', '.join(bound)}",
+                     collections=bound)
+
+
+async def _profile_id(conn, name: str) -> int:
     pid = await conn.fetchval(
         "SELECT id FROM model_profiles WHERE name = $1", name)
     if pid is None:

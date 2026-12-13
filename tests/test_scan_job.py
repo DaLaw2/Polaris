@@ -107,8 +107,9 @@ async def test_placeholder_revision(conn) -> None:
 async def test_registered(conn, root: str):
     """A collection, a folder prefix, or every searchable collection."""
     a, b = os.path.join(root, "a"), os.path.join(root, "b")
-    await conn.execute("INSERT INTO collections (name, root, searchable) VALUES "
-                       "($1, $3, TRUE), ($2, $4, FALSE)", *COLLS, a, b)
+    await conn.execute("INSERT INTO collections (name, root, searchable, profile_id) "
+                       "SELECT n, r, s, (SELECT min(id) FROM model_profiles WHERE maintained) FROM (VALUES "
+                       "($1, $3, TRUE), ($2, $4, FALSE)) v(n, r, s)", *COLLS, a, b)
     x = os.path.join(a, "x")
     paths = {x: (COLLS[0], True), os.path.join(x, "inner"): (COLLS[0], True),
              os.path.join(a, "xy"): (COLLS[0], True), os.path.join(a, "gone"): (COLLS[0], False),
@@ -122,13 +123,22 @@ async def test_registered(conn, root: str):
                        "SELECT work_id, $1, $2 FROM work_paths WHERE path = $3",
                        x + "-copy", COLLS[0], x)
     live = sorted(p for p, (c, on) in paths.items() if on and c == COLLS[0])
-    assert await scanning.registered(conn, COLLS[0], None) == (live, [x + "-copy"])
-    assert (await scanning.registered(conn, None, x))[0] == [x, os.path.join(x, "inner")]
-    assert os.path.join(b, "z") not in (await scanning.registered(conn, None, None))[0]
-    assert (await scanning.registered(conn, COLLS[1], None))[0] == [os.path.join(b, "z")]
+    pid = await profiles.profile_for(conn)
+    assert await scanning.registered(conn, COLLS[0], None, pid) == (live, [x + "-copy"])
+    assert (await scanning.registered(conn, None, x, pid))[0] == [x, os.path.join(x, "inner")]
+    assert os.path.join(b, "z") not in (await scanning.registered(conn, None, None, pid))[0]
+    assert (await scanning.registered(conn, COLLS[1], None, pid))[0] == [os.path.join(b, "z")]
+    other = await conn.fetchval("INSERT INTO model_profiles (name, maintained) "
+                                "VALUES ('registered-other', TRUE) RETURNING id")
+    await conn.execute("UPDATE collections SET profile_id = $1 WHERE name = $2", other, COLLS[0])
+    assert await scanning.registered(conn, COLLS[0], None, pid) == ([], [])
+    assert (await scanning.registered(conn, None, None, pid))[0] == []
+    assert (await scanning.registered(conn, None, None, other))[0] == live
     await conn.execute("DELETE FROM works WHERE content_key LIKE 'scanning:%'")
     await conn.execute("DELETE FROM collections WHERE name = ANY($1::text[])", list(COLLS))
-    print("  ok  a rescan covers present paths by collection, folder or every searchable one")
+    await conn.execute("DELETE FROM model_profiles WHERE id = $1", other)
+    print("  ok  a rescan covers present paths by collection, folder or every searchable one, "
+          "of collections bound to the job's profile only")
 
 
 async def run(conn, pid, who, *, cancel=False, **freeze) -> tuple[str, dict]:
@@ -156,9 +166,10 @@ async def count(conn, sql, *args):
 
 
 async def test_jobs(conn, root: Path):
-    await conn.execute("INSERT INTO collections (name, root) VALUES ($1, $2) "
+    await conn.execute("INSERT INTO collections (name, root, profile_id) "
+                       "VALUES ($1, $2, (SELECT min(id) FROM model_profiles WHERE maintained)) "
                        "ON CONFLICT (name) DO UPDATE SET root = EXCLUDED.root", COLL, str(root))
-    pid = await profiles.active_profile(conn)
+    pid = await profiles.profile_for(conn)
     versions = {n: await profiles.model_version(conn, n) for n in NAMES}
     await conn.execute("DELETE FROM model_profile_members WHERE profile_id = $1", pid)
     for vid in versions.values():

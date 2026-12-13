@@ -12,7 +12,6 @@ import Matrix, { HEAD_PARAMS } from './Matrix.vue'
 
 const props = defineProps({
   profile: { type: Object, required: true },
-  works: { type: Number, required: true },
   models: { type: Array, required: true },
   job: { type: Object, default: null },
   onChanged: { type: Function, default: () => {} },
@@ -52,17 +51,7 @@ async function stopMaintaining() {
   offing.value = false
 }
 
-const deriving = computed(() => !!props.job || p.value.deriving != null)
-const embedders = computed(() =>
-  p.value.members.filter(m => m.roles.some(r => r.role === 'embedding')).length)
-const activateBlock = computed(() => {
-  if (!p.value.maintained) return '需要保持更新'
-  if (deriving.value) return '計算中'
-  if (p.value.works < props.works) return `需要重新計算（${n(p.value.works)} / ${n(props.works)}）`
-  if (embedders.value !== 1) return '需要剛好一個向量模型'
-  return ''
-})
-const activate = () => edit({ active: true }, `已將「${p.value.name}」設為使用中`)
+const bound = computed(() => (p.value.collections || []).length > 0)
 
 async function remove() {
   try {
@@ -79,7 +68,7 @@ async function loadCoverage() {
 const missing = computed(() => (coverage.value || []).some(c => c.searchable.scored < c.searchable.works))
 async function scanMissing() {
   try {
-    const r = await api('/api/scan/jobs', { method: 'POST', body: { profile: p.value.name } })
+    const r = await api(`${base()}/scan`, { method: 'POST' })
     toast.ok(`${KIND.scan} #${r.job_id} ${STATE.queued}`)
     poll.refresh()
   } catch (e) { toast.bad(e) }
@@ -105,22 +94,19 @@ watch(() => poll.finished, loadCoverage)
       </template>
       <template v-else>
         <b>{{ p.name }}</b>
-        <span v-if="p.active" class="badge green">使用中</span>
         <button class="btn quiet sm icon-btn" title="改名" aria-label="改名" @click="renaming = p.name"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M11 2.5l2.5 2.5L5.5 13H3v-2.5z"/></svg></button>
       </template>
       <span class="pd-acts">
         <button class="btn sm" @click="emit('copy')">複製</button>
-        <ArmedButton v-if="!p.active" class="sm" label="設為使用中" confirm="確定切換？"
-                     :disabled="!!activateBlock" :title="activateBlock" :run="activate" />
-        <ArmedButton class="sm" label="刪除" :disabled="p.active"
-                     :title="p.active ? '使用中的設定檔無法刪除' : ''" :run="remove" />
+        <ArmedButton class="sm" label="刪除" :disabled="bound"
+                     :title="bound ? '有收藏庫使用的設定檔無法刪除' : ''" :run="remove" />
       </span>
     </div>
 
     <div class="md-scroll">
       <div class="inset pd-state">
-        <label class="pd-sw" :title="p.active ? '使用中的設定檔必須保持更新' : ''">
-          <Switch :model-value="p.maintained && !offing" :disabled="p.active || offing" @update:model-value="toggle" />
+        <label class="pd-sw" :title="bound ? '有收藏庫使用的設定檔必須保持更新' : ''">
+          <Switch :model-value="p.maintained && !offing" :disabled="bound || offing" @update:model-value="toggle" />
           保持更新
         </label>
         <template v-if="offing">
@@ -134,10 +120,18 @@ watch(() => poll.finished, loadCoverage)
             <span>{{ n(job.done) }} / {{ n(job.total) }}</span>
           </template>
         </span>
-        <span v-else-if="p.maintained" class="pd-count">{{ n(p.works) }} / {{ n(works) }}</span>
+        <span v-else-if="p.maintained" class="pd-count">{{ n(p.works) }} / {{ n(p.expected) }}</span>
       </div>
 
-      <div v-if="p.active" class="inset pd-warn">
+      <div class="inset pd-cols">
+        <span>收藏庫</span>
+        <span v-if="bound" class="pd-col-list">
+          <span v-for="c in p.collections" :key="c" class="badge">{{ c }}</span>
+        </span>
+        <span v-else class="pd-none">沒有收藏庫使用</span>
+      </div>
+
+      <div v-if="bound" class="inset pd-warn">
         <span>修改會重新計算</span>
       </div>
 
@@ -146,7 +140,8 @@ watch(() => poll.finished, loadCoverage)
       <div class="card">
         <div class="card-h">
           <b>已分析</b>
-          <button v-if="missing" class="btn sm soft pd-scan" @click="scanMissing">分析缺少的</button>
+          <button v-if="bound && missing" class="btn sm soft pd-scan" @click="scanMissing">分析缺少的</button>
+          <span v-else-if="!bound" class="count pd-scan">沒有收藏庫使用，不需要分析</span>
         </div>
         <div class="row-g row-h pd-cov">
           <span>模型</span><span class="num-c">可搜尋收藏庫</span><span class="num-c">其他收藏庫</span>
@@ -173,13 +168,16 @@ watch(() => poll.finished, loadCoverage)
 .admin .pd-h { flex-wrap: wrap; }
 .admin .pd-name { width: 16rem; height: 30px; }
 .admin .pd-acts { margin-left: auto; display: flex; gap: var(--s-2); }
-.admin .pd-state, .admin .pd-warn { display: flex; align-items: center; gap: var(--s-3); font-size: var(--fs-sm); }
+.admin .pd-state, .admin .pd-warn, .admin .pd-cols { display: flex; align-items: center; gap: var(--s-3); font-size: var(--fs-sm); }
 .admin .pd-sw { display: flex; align-items: center; gap: 10px; cursor: pointer; }
 .admin .pd-job, .admin .pd-count { margin-left: auto; display: flex; align-items: center; gap: var(--s-3); color: var(--text2); font-variant-numeric: tabular-nums; }
 .admin .pd-job .track { width: 12rem; background: var(--border); }
 .admin .pd-warn { background: var(--orange-soft); color: var(--orange); }
 .admin .pd-warn .btn { margin-left: auto; }
 .admin .pd-scan { margin-left: auto; }
+.admin .pd-cols > span:first-child { color: var(--text2); }
+.admin .pd-col-list { display: flex; flex-wrap: wrap; gap: 4px; }
+.admin .pd-none { color: var(--text3); }
 .admin .pd-cov { grid-template-columns: minmax(8rem, 1fr) 14rem 14rem; }
 .admin .pd-lack { color: var(--orange); }
 </style>

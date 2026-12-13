@@ -4,12 +4,14 @@ import sys
 import tempfile
 from pathlib import Path
 
-from _common import dsn, refused
+from _common import dsn, refused, run_derives
 
 DSN = dsn()
 
 from polaris import state  # noqa: E402
 from polaris.catalog import api as catalog_api  # noqa: E402
+from polaris.derivation import derive  # noqa: E402
+from polaris.models import profiles  # noqa: E402
 
 A, B, C = "endpoint-test-a", "endpoint-test-b", "endpoint-test-c"
 KEYS = ["collection-endpoint-test:1", "collection-endpoint-test:2",
@@ -19,6 +21,8 @@ KEYS = ["collection-endpoint-test:1", "collection-endpoint-test:2",
 async def clean(conn) -> None:
     await conn.execute("DELETE FROM works WHERE content_key = ANY($1::text[])", KEYS)
     await conn.execute("DELETE FROM collections WHERE name = ANY($1::text[])", [A, B, C])
+    await conn.execute("DELETE FROM scan_jobs")
+    await conn.execute("DELETE FROM model_profiles WHERE name LIKE 'rebind-%'")
 
 
 async def named(name):
@@ -66,7 +70,7 @@ async def main(one: str, two: str) -> None:
     await q("INSERT INTO work_copies (work_id, path, collection) VALUES ($1, $2, $3)",
             wid, str(Path(two) / "a work"), B)
     await q("INSERT INTO derived.work_search (profile_id, id, folder_path, "
-            "collection) VALUES (active_profile_id(), $1, $2, $3)",
+            "collection) VALUES ((SELECT min(id) FROM model_profiles WHERE maintained), $1, $2, $3)",
             wid, str(Path(one) / "a work"), A)
     assert ((await named(A))["works"], (await named(B))["works"]) == (1, 0)
     for name in (A, B):
@@ -155,6 +159,56 @@ async def main(one: str, two: str) -> None:
     print("  ok  an empty collection just points elsewhere; unheld ones go and stay gone")
 
 
+async def rebind(one: str) -> None:
+    """Binding a collection to another profile rescans and re-derives it."""
+    await catalog_api.create_collection(catalog_api.CollectionCreate(name=A, root=one))
+    was = (await named(A))["profile_id"]
+    wid = await work(KEYS[0], "work_paths", Path(one) / "a work", A)
+    async with state.store.acquire() as conn:
+        await derive.derive_works(conn, [wid])
+        new = await conn.fetchval("INSERT INTO model_profiles (name, maintained) "
+                                  "VALUES ('rebind-new', TRUE) RETURNING id")
+        off = await conn.fetchval("INSERT INTO model_profiles (name) "
+                                  "VALUES ('rebind-off') RETURNING id")
+    held = "SELECT array_agg(profile_id ORDER BY profile_id) FROM derived.work_search WHERE id = $1"
+    assert await q(held, wid) == [was]
+
+    await refused(catalog_api.edit_collection(A, catalog_api.CollectionEdit(profile=off)),
+                  409, "profile_not_maintained")
+    await refused(catalog_api.edit_collection(A, catalog_api.CollectionEdit(profile=new)),
+                  400, "profile_has_no_members")
+    assert (await named(A))["profile_id"] == was and await q("SELECT count(*) FROM scan_jobs") == 0
+    print("  ok  rebinding to an unmaintained or empty profile is refused and changes nothing")
+
+    async with state.store.acquire() as conn:
+        vid = await profiles.model_version(conn, "rebind-fake")
+        await conn.execute("INSERT INTO model_profile_members VALUES ($1, $2, 1)", new, vid)
+    out = await catalog_api.edit_collection(A, catalog_api.CollectionEdit(profile=new))
+    assert out["profile_id"] == (await named(A))["profile_id"] == new, out
+    async with state.store.acquire() as conn:
+        jobs = [dict(r) for r in await conn.fetch(
+            "SELECT kind, collection, path, params, model_profile_id FROM scan_jobs "
+            "WHERE id = ANY($1::bigint[]) ORDER BY id", out["job_ids"])]
+    scan, *derives = jobs
+    assert (scan["kind"], scan["collection"], scan["path"], scan["model_profile_id"]) == (
+        "scan", A, None, new), scan
+    assert '"force": false' in scan["params"], scan
+    assert sorted((d["kind"], d["model_profile_id"]) for d in derives) == [
+        ("derive", was), ("derive", new)], derives
+    assert all(f"[{wid}]" in d["params"] for d in derives), derives
+    assert await q(held, wid) == [was]
+    assert sorted(await run_derives()) == sorted([was, new])
+    assert await q(held, wid) == [new]
+    print("  ok  rebinding queues a scan for missing scores and re-derives under both "
+          "profiles; the old profile's rows go")
+
+    again = await catalog_api.edit_collection(A, catalog_api.CollectionEdit(profile=new))
+    assert again["job_ids"] == [], again
+    print("  ok  naming the profile a collection already has queues nothing")
+    async with state.store.acquire() as conn:
+        await conn.execute("DELETE FROM model_profile_members WHERE model_version_id = $1", vid)
+
+
 async def run() -> None:
     await state.store.connect()
     try:
@@ -162,6 +216,8 @@ async def run() -> None:
             await clean(conn)
         with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
             await main(one, two)
+        with tempfile.TemporaryDirectory() as one:
+            await rebind(one)
     finally:
         async with state.store.acquire() as conn:
             await clean(conn)

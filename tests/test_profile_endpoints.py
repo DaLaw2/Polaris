@@ -1,14 +1,19 @@
-"""A model profile is built, filled, switched to and removed from the page.
+"""A model profile is built, filled, bound to a collection and removed from the page.
 
     POLARIS_TEST_DSN=postgresql://.../polaris_test python tests/test_profile_endpoints.py
 """
 import asyncio
+import os
+import tempfile
 
 from _common import define, dsn, refused, run_derives
 
 DSN = dsn()
 
+import asyncpg  # noqa: E402
+
 from polaris import state  # noqa: E402
+from polaris.catalog import api as catalog_api  # noqa: E402
 from polaris.derivation import derive  # noqa: E402
 from polaris.jobs import worker  # noqa: E402
 from polaris.models import api  # noqa: E402
@@ -17,6 +22,7 @@ from polaris.shared import tuning  # noqa: E402
 
 NEW, COPY = "profile-test-new", "profile-test-copy"
 KEY = "profile-test:1"
+COLL = "profile-test-coll"
 Role, Member, Edit = api.RoleRequest, api.MemberRequest, api.ProfileEdit
 
 
@@ -24,6 +30,7 @@ async def clean(conn) -> None:
     ids = [r["id"] for r in await conn.fetch(
         "SELECT id FROM model_profiles WHERE name LIKE 'profile-test-%'")]
     await conn.execute("DELETE FROM scan_jobs WHERE model_profile_id = ANY($1::smallint[])", ids)
+    await conn.execute("DELETE FROM collections WHERE name = $1", COLL)
     await conn.execute("DELETE FROM model_profiles WHERE id = ANY($1::smallint[])", ids)
     await conn.execute("DELETE FROM works WHERE content_key = $1", KEY)
     await conn.execute(
@@ -66,7 +73,6 @@ async def main() -> None:
                 "FROM model_definitions WHERE name = ANY($1::text[]) "
                 "GROUP BY name, spec #>> '{source,revision}' ON CONFLICT DO NOTHING",
                 ["animetimm", "canary"])
-            base = await conn.fetchval("SELECT id FROM model_profiles WHERE active")
 
         models = (await api.list_models())["models"]
         assert {"animetimm", "canary"} <= {m["name"] for m in models}
@@ -78,7 +84,7 @@ async def main() -> None:
         fresh = (await listed())[NEW]
         assert seeded == len(tuning.PROFILE_PARAMS)
         assert fresh["members"] == [] and fresh["works"] == 0
-        assert not fresh["active"] and not fresh["maintained"]
+        assert not fresh["maintained"] and fresh["collections"] == []
         await refused(api.create_model_profile(api.ProfileRequest(name=NEW)), 409)
         print(f"  ok  a new profile starts empty with {seeded} parameters; a name twice is refused")
 
@@ -127,47 +133,57 @@ async def main() -> None:
         await refused(api.edit_model_profile(copied["id"], Edit(name=NEW)), 409)
         print("  ok  a copy carries members, roles and tuned parameters; renames avoid taken names")
 
-        await refused(api.edit_model_profile(pid, Edit(active=True)), 409)
-        await refused(api.edit_model_profile(pid, Edit(maintained=True, active=True)),
-                      409, "profile_needs_embedding")
         both = Member(rank=2, roles=[Role(role="general"), Role(role="embedding")])
         assert (await api.put_model_profile_member(pid, "animetimm", both))["deriving"] is None
+        root = tempfile.mkdtemp()
+        bind = catalog_api.CollectionCreate(name=COLL, root=root, profile=pid)
+        await refused(catalog_api.create_collection(bind), 409, "profile_not_maintained")
+        async with state.store.acquire() as conn:
+            try:
+                await conn.execute("INSERT INTO collections (name, root, profile_id) "
+                                   "VALUES ($1, $2, $3)", COLL, root, pid)
+                raise AssertionError("a collection was bound to an unmaintained profile")
+            except asyncpg.CheckViolationError:
+                pass
+        print("  ok  a collection cannot be bound to an unmaintained profile")
+
         out = await api.edit_model_profile(pid, Edit(maintained=True))
         assert out["deriving"] is not None, out
         assert await count("SELECT COUNT(*) FROM scan_jobs WHERE kind = 'derive' "
                            "AND state = 'queued' AND model_profile_id = $1", pid) == 1
-        await refused(api.edit_model_profile(pid, Edit(active=True)), 409, "profile_not_derived")
         joined = await api.put_model_profile_member(pid, "animetimm", Member(rank=2, roles=[
             Role(role="general", score_cutoff=0.45), Role(role="embedding")]))
         assert joined["deriving"] == out["deriving"], joined
-        print("  ok  activation needs one embedding model and a finished derive; edits join the queued one")
+        print("  ok  maintaining queues a derive; edits join the queued one")
 
         assert pid in await run_derives("profile-test")
-        await api.edit_model_profile(pid, Edit(active=True))
-        assert await count("SELECT active_profile_id()") == pid
-        assert await count("SELECT COUNT(*) FROM work_search") == await count(
-            "SELECT COUNT(*) FROM works")
-        for edit in (Edit(active=False), Edit(maintained=False)):
-            await refused(api.edit_model_profile(pid, edit), 409)
-        await refused(api.delete_model_profile(pid), 409)
-        print("  ok  a derived profile goes live and cannot be deleted, switched off or unmaintained")
-
+        assert (await catalog_api.create_collection(bind))["profile_id"] == pid
+        assert (await listed())[NEW]["collections"] == [COLL]
+        held = await refused(api.edit_model_profile(pid, Edit(maintained=False)),
+                             409, "profile_bound")
+        assert held["collections"] == [COLL], held
+        await refused(api.delete_model_profile(pid), 409, "profile_bound")
         async with state.store.acquire() as conn:
-            for table, cols in (("model_profile_members", "model_version_id, 0"),
-                                ("model_profile_roles", "model_version_id, role")):
-                await conn.execute(
-                    f"INSERT INTO {table} SELECT $1, {cols} FROM model_profile_roles "
-                    "WHERE profile_id = $2 AND role = 'embedding' ON CONFLICT DO NOTHING",
-                    base, pid)
-            await derive.refresh_derived(conn, base)
-        await api.edit_model_profile(base, Edit(active=True))
+            for sql, error in (
+                    ("UPDATE model_profiles SET maintained = FALSE WHERE id = $1",
+                     asyncpg.CheckViolationError),
+                    ("DELETE FROM model_profiles WHERE id = $1",
+                     asyncpg.ForeignKeyViolationError)):
+                try:
+                    await conn.execute(sql, pid)
+                    raise AssertionError(f"a bound profile let through: {sql}")
+                except error:
+                    pass
+        await catalog_api.delete_collection(COLL)
+        os.rmdir(root)
+        print("  ok  a bound profile stays maintained and is not deleted, in the API and the database")
+
         await api.edit_model_profile(pid, Edit(maintained=False))
         derived = "SELECT COUNT(*) FROM derived.work_search WHERE profile_id = $1"
         assert await count(derived, pid) == 0
         async with state.store.acquire() as conn:
             await derive.refresh_derived(conn, pid)
         assert await count(derived, pid) == 0
-        await refused(api.edit_model_profile(pid, Edit(maintained=True, active=True)), 409)
         print("  ok  unmaintaining drops what it derived, and a late derive batch writes nothing")
 
         async with state.store.acquire() as conn:

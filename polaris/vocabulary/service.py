@@ -115,8 +115,10 @@ class EntityManager:
         for r in rows:
             if r["kind"] in FILTER_KINDS:
                 filters[r["term"].strip().lower()] = (r["kind"], r["slug"])
-            elif r["kind"] == "tag":
-                by_concept.setdefault(r["concept_id"], []).append(r["term"])
+            elif r["kind"] in ("tag", "character"):
+                members = by_concept.setdefault(r["concept_id"], [r["slug"]])
+                if r["term"] not in members:
+                    members.append(r["term"])
 
         synonyms: dict[str, list[str]] = {}
         for members in by_concept.values():

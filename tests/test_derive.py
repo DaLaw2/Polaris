@@ -13,15 +13,18 @@ DSN = dsn()
 import asyncpg  # noqa: E402
 
 from polaris import state  # noqa: E402
+from polaris.catalog import identity  # noqa: E402
 from polaris.derivation import derive  # noqa: E402
-from polaris.models import profiles  # noqa: E402
+from polaris.shared import tuning  # noqa: E402
 from polaris.models.backends.base import RawScore  # noqa: E402
 from polaris.observation import ingest  # noqa: E402
 from polaris.observation.domain import Measurement  # noqa: E402
+from polaris.vocabulary import api as vocabulary_api  # noqa: E402
 from polaris.vocabulary import terms  # noqa: E402
 from polaris.vocabulary.service import EntityManager  # noqa: E402
 
 COLL = "derive-test"
+COLL2, OTHER = "derive-test2", "derive-test-other"
 TAG = {"test": "test_derive"}
 ROLES = ("general", "character", "copyright", "artist", "rating")
 
@@ -32,7 +35,7 @@ def seen(key, scores=None, **kw):
 
 async def clean(conn):
     ids = [r["id"] for r in await conn.fetch(
-        "SELECT id FROM works WHERE content_key LIKE 'derive-test:%'")]
+        "SELECT id FROM works WHERE content_key LIKE 'derive-test%:%'")]
     await conn.execute("DELETE FROM work_claims WHERE work_id = ANY($1::int[])", ids)
     await conn.execute("DELETE FROM works WHERE id = ANY($1::int[])", ids)
     await conn.execute("DELETE FROM scan_runs WHERE params @> $1::jsonb", json.dumps(TAG))
@@ -44,7 +47,8 @@ async def clean(conn):
         await conn.execute(
             f"DELETE FROM {table} WHERE model_version_id IN "
             "(SELECT id FROM model_versions WHERE backend IN ('fake', 'fake2'))")
-    await conn.execute("DELETE FROM collections WHERE name = $1", COLL)
+    await conn.execute("DELETE FROM collections WHERE name = ANY($1::text[])", [COLL, COLL2])
+    await conn.execute("DELETE FROM model_profiles WHERE name = $1", OTHER)
 
 
 async def tags(conn, work_id):
@@ -70,8 +74,8 @@ async def main():
     try:
         async with state.store.acquire() as conn:
             await clean(conn)
-            await conn.execute("INSERT INTO collections (name, root, searchable) "
-                               "VALUES ($1, '/derive-test', FALSE)", COLL)
+            await conn.execute("INSERT INTO collections (name, root, searchable, profile_id) "
+                               "VALUES ($1, '/derive-test', FALSE, (SELECT min(id) FROM model_profiles WHERE maintained))", COLL)
             fake = await member(conn, "fake", ROLES)
             series = "SELECT series FROM work_search WHERE id = $1"
             current = "SELECT run_id FROM work_search WHERE id = $1"
@@ -209,17 +213,73 @@ async def main():
             assert await snapshot(conn, [a, b, d]) == before
             print("  ok  deriving one work agrees with deriving them all")
 
-            tr = conn.transaction()
-            await tr.start()
-            await conn.execute("UPDATE model_profiles SET active = FALSE")
+            other = await conn.fetchval("INSERT INTO model_profiles (name, maintained) "
+                                        "VALUES ($1, TRUE) RETURNING id", OTHER)
+            for name, value in tuning.PROFILE_PARAMS.items():
+                await tuning.set_param(conn, name, value, other)
+            await conn.execute("INSERT INTO model_profile_members (profile_id, model_version_id, "
+                               "rank) VALUES ($1, $2, 1)", other, fake)
+            await conn.execute("INSERT INTO model_profile_roles (profile_id, model_version_id, "
+                               "role, score_cutoff) VALUES ($1, $2, 'general', 0.95)", other, fake)
+            assert await derive.refresh_derived(conn, other) == 0
+            print("  ok  a maintained profile no collection is bound to derives nothing")
+
+            await conn.execute("INSERT INTO collections (name, root, searchable, profile_id) "
+                               "VALUES ($1, '/derive-test2', FALSE, $2)", COLL2, other)
+            r6 = await ingest.begin_run(conn, TAG)
+            e = await ingest.record_observation(conn, r6, observed(
+                "e", [RawScore("general", "mid", 0.9)], COLL2))
+            f = await ingest.record_observation(conn, r6, observed(
+                "f", [RawScore("general", "mid", 0.99)], COLL2))
+            await derive.derive_works(conn, [d, e, f])
+            rows = ("SELECT profile_id, id FROM derived.work_search "
+                    "WHERE id = ANY($1::int[]) ORDER BY id")
+            default = await conn.fetchval("SELECT profile_id FROM collections WHERE name = $1", COLL)
+            assert [tuple(r) for r in await conn.fetch(rows, [d, e, f])] == [
+                (default, d), (other, e), (other, f)]
+            stored = "SELECT count(*) FROM derived.work_tags WHERE work_id = $1 AND tag = 'mid'"
+            assert await conn.fetchval(stored, e) == 0 and await tags(conn, e) == set()
+            assert await conn.fetchval(stored, d) == 1 and ("general", "mid") in await tags(conn, d)
+            assert ("general", "mid") in await tags(conn, f)
+            assert [tuple(r) for r in await conn.fetch(
+                "SELECT id, collection FROM work_search WHERE id = ANY($1::int[]) ORDER BY id",
+                [d, e])] == [(d, COLL), (e, COLL2)]
+            print("  ok  two collections bound to two profiles each derive only their own works")
+
+            await conn.execute("UPDATE work_paths SET present = FALSE WHERE work_id = $1", e)
+            await identity.record_path(conn, e, "/derive-test/e", COLL)
+            await derive.derive_works(conn, [e])
+            for table, key in (("work_search", "id"), ("work_tags", "work_id"),
+                               ("work_model_claims", "work_id")):
+                assert not await conn.fetchval(
+                    f"SELECT count(*) FROM derived.{table} "
+                    f"WHERE profile_id = $1 AND {key} = $2", other, e), table
+            assert [tuple(r) for r in await conn.fetch(rows, [e])] == [(default, e)]
+            assert await tags(conn, e) == {("general", "mid")}
+            assert await conn.fetchval("SELECT collection FROM work_search WHERE id = $1", e) == COLL
+            print("  ok  a work moved to another collection drops the old profile's rows")
+
+            assert await derive.refresh_derived(conn, other) == 1
+            assert await derive.refresh_derived(conn, other, work_ids=[d, e, f]) == 1
+            print("  ok  re-deriving one profile touches only its collections' works")
+
+            await conn.execute("INSERT INTO derived.work_tags (profile_id, work_id, category, "
+                               "tag, freq_ratio, avg_score) VALUES ($1, $2, 'general', "
+                               "'derive-test-stray', 1, 1)", other, d)
+            assert d not in await derive.works_naming(conn, ["derive-test-stray"])
+            assert f in await derive.works_naming(conn, ["mid"])
+            print("  ok  works_naming reads each work's own profile")
+
+            jobs = await vocabulary_api._queue_derive(conn, [d, e, f])
             try:
-                await conn.fetchval("SELECT active_profile_id()")
-                raise AssertionError("no active profile went unnoticed")
-            except asyncpg.RaiseError as e:
-                assert "no model profile is active" in str(e)
-            await tr.rollback()
-            assert await profiles.active_profile(conn) is not None
-            print("  ok  with no active profile the views refuse instead of guessing")
+                queued = await conn.fetch("SELECT model_profile_id, params->'works' AS works "
+                                          "FROM scan_jobs WHERE id = ANY($1::bigint[]) "
+                                          "ORDER BY model_profile_id", jobs)
+                assert [(r["model_profile_id"], json.loads(r["works"])) for r in queued] == [
+                    (default, sorted([d, e])), (other, [f])]
+            finally:
+                await conn.execute("DELETE FROM scan_jobs WHERE id = ANY($1::bigint[])", jobs)
+            print("  ok  a vocabulary change queues one job per profile with affected works")
         print("all derive checks passed")
     finally:
         async with state.store.acquire() as conn:

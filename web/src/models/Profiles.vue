@@ -14,12 +14,11 @@ const poll = usePoll()
 const toast = useToast()
 
 const profiles = ref([])
-const works = ref(0)
 const models = ref([])
 const loaded = ref(false)
 const adding = ref(null)
 
-const sel = computed(() => Number(route.query.id) || profiles.value.find(p => p.active)?.id || null)
+const sel = computed(() => Number(route.query.id) || profiles.value[0]?.id || null)
 const current = computed(() => profiles.value.find(p => p.id === sel.value) || null)
 const maintained = computed(() => profiles.value.filter(p => p.maintained).length)
 const open = id => router.replace({ query: { ...route.query, id } })
@@ -31,7 +30,6 @@ async function load() {
     const [p, m] = await Promise.all([api('/api/model-profiles'), api('/api/models')])
     if (mine !== seq) return
     profiles.value = p.profiles
-    works.value = p.works
     models.value = m.models
   } catch (e) { toast.bad(e) }
   loaded.value = true
@@ -47,7 +45,7 @@ function progress(p) {
     return { tone: 'blue', text: j.total ? `計算中 ${n(j.done)} / ${n(j.total)}` : '計算中' }
   }
   if (j) return { tone: 'blue', text: '排隊中' }
-  if (p.maintained && p.works < works.value) return { tone: 'orange', text: '需要重新計算' }
+  if (p.maintained && p.works !== p.expected) return { tone: 'orange', text: '需要重新計算' }
   return null
 }
 
@@ -104,16 +102,16 @@ onMounted(load)
                 :class="['row-g', 'mdl-row', { on: p.id === sel }]" @click="open(p.id)">
           <span class="mdl-name">{{ p.name }}</span>
           <span class="mdl-tags">
-            <span v-if="p.active" class="badge green">使用中</span>
             <span v-if="p.maintained" class="badge">保持更新</span>
             <span v-if="progress(p)" :class="['badge', progress(p).tone]">{{ progress(p).text }}</span>
           </span>
+          <span class="mdl-cols">{{ p.collections.length ? p.collections.join('、') : '沒有收藏庫' }}</span>
         </button>
         <EmptyState v-if="!profiles.length" :title="loaded ? '沒有資料' : '載入中'" />
       </div>
     </div>
 
-    <ProfileDetail v-if="current" :key="current.id" :profile="current" :works="works"
+    <ProfileDetail v-if="current" :key="current.id" :profile="current"
                    :models="models" :job="jobOf(current.id)"
                    @changed="changed" @copy="startAdd(current.name)" />
     <div v-else class="card md-detail mdl-none">
@@ -138,6 +136,7 @@ onMounted(load)
   grid-template-columns: minmax(0, 1fr); row-gap: 4px;
 }
 .admin .mdl-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: var(--fs-md); }
+.admin .mdl-cols { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--text3); }
 .admin .mdl-tags { display: flex; gap: 4px; flex-wrap: wrap; }
 .admin .mdl-tags:empty { display: none; }
 .admin .mdl-none { justify-content: center; }

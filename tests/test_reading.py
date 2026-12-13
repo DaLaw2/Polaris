@@ -30,8 +30,8 @@ async def main(root: Path, outside: Path) -> None:
     try:
         async with state.store.acquire() as conn:
             await conn.execute("DELETE FROM collections WHERE name = $1", COLL)
-            await conn.execute("INSERT INTO collections (name, root, searchable) "
-                               "VALUES ($1, $2, FALSE)", COLL, str(root.resolve()))
+            await conn.execute("INSERT INTO collections (name, root, searchable, profile_id) "
+                               "VALUES ($1, $2, FALSE, (SELECT min(id) FROM model_profiles WHERE maintained))", COLL, str(root.resolve()))
             await config.load_collections(conn)
 
         info = await catalog_api.work_pages(str(work))

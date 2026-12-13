@@ -12,7 +12,7 @@ from polaris.models import profiles
 CHUNK = 1024
 TTL = 60.0
 
-_cache: dict[tuple[int, float], tuple[float, dict[int, list[tuple[int, float]]]]] = {}
+_cache: dict[tuple[int, int, float], tuple[float, dict[int, list[tuple[int, float]]]]] = {}
 
 
 def group(ids: list[int], vectors: np.ndarray,
@@ -49,21 +49,26 @@ def group(ids: list[int], vectors: np.ndarray,
     return {ids[a]: [(ids[b], s) for b, s in m] for a, m in groups.items()}
 
 
-async def groups(conn, min_score: float) -> dict[int, list[tuple[int, float]]]:
-    """Near-duplicate groups among works on disk, by the active profile's
-    work vectors."""
-    version = await profiles.embedding_version(conn)
+async def groups(conn, min_score: float, profile: int | None = None
+                 ) -> dict[int, list[tuple[int, float]]]:
+    """Near-duplicate groups among works on disk in the profile's
+    collections, by its work vectors; None is the default profile."""
+    if profile is None:
+        profile = await profiles.profile_for(conn)
+    version = await profiles.embedding_version(conn, profile)
     if version is None:
         return {}
-    key = (version, min_score)
+    key = (profile, version, min_score)
     hit = _cache.get(key)
     if hit and time.monotonic() - hit[0] < TTL:
         return hit[1]
     rows = await conn.fetch(
         "SELECT v.work_id, v.vec::real[] AS vec FROM derived.work_vectors v "
+        "JOIN work_identity i ON i.id = v.work_id "
+        "JOIN collections c ON c.name = i.collection AND c.profile_id = $2 "
         "WHERE v.model_version_id = $1 AND EXISTS ("
         "  SELECT 1 FROM work_paths p WHERE p.work_id = v.work_id AND p.present)"
-        " ORDER BY v.work_id", version)
+        " ORDER BY v.work_id", version, profile)
     if not rows:
         return {}
     ids = [r["work_id"] for r in rows]

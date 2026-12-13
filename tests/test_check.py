@@ -80,13 +80,13 @@ def test_stream_work_without_a_collection(tmp: Path) -> None:
 
 async def test_tiers(conn, tmp: Path) -> int:
     """Exact first and free; the rest go to the models once; nothing is admitted."""
-    pid = await profiles.active_profile(conn)
+    pid = await profiles.profile_for(conn)
     vid = await profiles.model_version(conn, "fake")
     await conn.execute("INSERT INTO model_profile_members (profile_id, model_version_id, "
                        "rank) VALUES ($1, $2, 1) ON CONFLICT DO NOTHING", pid, vid)
     await conn.execute("INSERT INTO model_profile_roles (profile_id, model_version_id, "
                        "role) VALUES ($1, $2, 'embedding') ON CONFLICT DO NOTHING", pid, vid)
-    params = await checking.freeze(conn, ["x"])
+    params = await checking.freeze(conn, ["x"], pid)
     assert params["paths"] == ["x"] and params["near"] == 0.92, params
     assert params["version"] == {"id": vid, "backend": "fake"}, params
     print("  ok  a check freezes its items, the embedding model and check:near")
@@ -106,7 +106,7 @@ async def test_tiers(conn, tmp: Path) -> int:
               "(SELECT count(*) FROM work_copies)"
     before = tuple(await conn.fetchrow(counted))
     job_id = await worker.enqueue(conn, "check", params=await checking.freeze(
-        conn, [str(p) for p in items]))
+        conn, [str(p) for p in items], pid))
     job = await worker.claim(conn, "check-test")
     assert job["id"] == job_id and job["kind"] == "check"
     assert await worker.run_job(conn, job, checking.job_body(
@@ -180,6 +180,38 @@ async def test_replace_keeps_the_work(conn, tmp, held_id) -> None:
           "and a scan is queued")
 
 
+async def test_check_spans_profiles(conn, tmp: Path) -> None:
+    """One check job per embedding model the collections' profiles use."""
+    fake = await profiles.model_version(conn, "fake")
+    other = await profiles.model_version(conn, "fake-other")
+    made = {}
+    for name, version in (("check-same", fake), ("check-other", other), ("check-none", None)):
+        pid = made[name] = await conn.fetchval(
+            "INSERT INTO model_profiles (name, maintained) VALUES ($1, TRUE) RETURNING id", name)
+        if version is not None:
+            await conn.execute("INSERT INTO model_profile_members VALUES ($1, $2, 1)", pid, version)
+            await conn.execute("INSERT INTO model_profile_roles (profile_id, model_version_id, "
+                               "role) VALUES ($1, $2, 'embedding')", pid, version)
+        await conn.execute("INSERT INTO collections (name, root, profile_id) VALUES ($1, $2, $3)",
+                           name, str(tmp / name), pid)
+    await config.load_collections(conn)
+    try:
+        out = await observation_api.create_check_job(observation_api.CheckJobRequest(
+            paths=[str(work(tmp / "inbox" / "spans"))]))
+        jobs = await conn.fetch("SELECT params FROM scan_jobs WHERE id = ANY($1::bigint[]) "
+                                "ORDER BY id", out["job_ids"])
+        versions = [checking.scanning.as_dict(j["params"])["version"]["id"] for j in jobs]
+        assert versions == [fake, other], versions
+        print("  ok  a check runs once per embedding model its collections' profiles use; "
+              "profiles sharing one share the job, one without is skipped")
+    finally:
+        await conn.execute("DELETE FROM scan_jobs WHERE kind = 'check'")
+        await conn.execute("DELETE FROM collections WHERE name = ANY($1::text[])", list(made))
+        await conn.execute("DELETE FROM model_profiles WHERE id = ANY($1::smallint[])",
+                           list(made.values()))
+        await config.load_collections(conn)
+
+
 async def test_endpoints_and_guard(conn, tmp: Path) -> None:
     """Creating and forgetting a check, and which items preview may read."""
     (tmp / "note.txt").write_text("x")
@@ -189,11 +221,11 @@ async def test_endpoints_and_guard(conn, tmp: Path) -> None:
             observation_api.CheckJobRequest(paths=paths)), 400, code)
     made = await observation_api.create_check_job(observation_api.CheckJobRequest(
         paths=[str(work(tmp / "inbox" / "later"))]))
+    [job_id] = made["job_ids"]
     assert made["state"] == "queued" and await conn.fetchval(
-        "SELECT kind FROM scan_jobs WHERE id = $1", made["job_id"]) == "check"
-    assert await observation_api.forget_check_job(made["job_id"]) == {
-        "forgotten": made["job_id"]}
-    await refused(observation_api.forget_check_job(made["job_id"]), 404, "check_not_found")
+        "SELECT kind FROM scan_jobs WHERE id = $1", job_id) == "check"
+    assert await observation_api.forget_check_job(job_id) == {"forgotten": job_id}
+    await refused(observation_api.forget_check_job(job_id), 404, "check_not_found")
     print("  ok  a check job refuses empty, non-work and in-library items, and is forgotten once")
 
     inside, outside = tmp / "inbox" / "fresh", work(tmp / "elsewhere")
@@ -204,6 +236,8 @@ async def test_endpoints_and_guard(conn, tmp: Path) -> None:
     catalog_api._forget_check_roots()
     await refused(catalog_api._readable(str(inside)), 403)
     print("  ok  a checked item is readable only while its check is on record")
+
+    await test_check_spans_profiles(conn, tmp)
 
 
 async def cleanup(conn) -> None:
@@ -227,7 +261,8 @@ async def main() -> None:
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
             await cleanup(conn)
-            await conn.execute("INSERT INTO collections (name, root) VALUES ($1, $2)",
+            await conn.execute("INSERT INTO collections (name, root, profile_id) "
+                               "VALUES ($1, $2, (SELECT min(id) FROM model_profiles WHERE maintained))",
                                COLL, str(tmp / "lib"))
             await config.load_collections(conn)
             test_stream_work_without_a_collection(tmp)

@@ -134,7 +134,7 @@ async def check_explain(conn, fake, fake2, e):
         "($1, 'character', 'wt-char', 0.3, 'test')", fake)
     await conn.execute("UPDATE model_profile_roles SET score_cutoff = 0.8 "
                        "WHERE model_version_id = $1 AND role = 'general'", fake2)
-    pid = await profiles.active_profile(conn)
+    pid = await profiles.profile_for(conn)
     run = await ingest.begin_run(conn, TAG)
     scores = {"fake": [RawScore("general", "wt-shared", 0.95), RawScore("general", "wt-mid", 0.4),
                        RawScore("general", "wt-low", 0.2)],
@@ -191,8 +191,8 @@ async def check_coverage(conn, pid, before):
 
 async def check_overview(conn, pid, a):
     before = await jobs_api.overview()
-    await conn.execute("INSERT INTO collections (name, root, searchable) "
-                       "VALUES ($1, '/wt-empty', TRUE)", EMPTY)
+    await conn.execute("INSERT INTO collections (name, root, searchable, profile_id) "
+                       "VALUES ($1, '/wt-empty', TRUE, (SELECT min(id) FROM model_profiles WHERE maintained))", EMPTY)
     for kind, slug in (("character", "wt-lone"), ("artist", "wt-clash-artist")):
         await terms.map_term(conn, "wt-clash", await terms.concept(conn, kind, slug))
     job = await worker.enqueue_derive(conn, pid, [a])
@@ -224,11 +224,11 @@ async def main():
         async with state.store.acquire() as conn:
             await clean(conn)
             for name, searchable in ((COLL, True), (OTHER, False)):
-                await conn.execute("INSERT INTO collections (name, root, searchable) "
-                                   "VALUES ($1, $2, $3)", name, f"/{name}", searchable)
+                await conn.execute("INSERT INTO collections (name, root, searchable, profile_id) "
+                                   "VALUES ($1, $2, $3, (SELECT min(id) FROM model_profiles WHERE maintained))", name, f"/{name}", searchable)
             fake = await member(conn, "fake", ["general", "character", "copyright", "rating"])
             fake2 = await member(conn, "fake2", ["general"], yields=True)
-            pid = await profiles.active_profile(conn)
+            pid = await profiles.profile_for(conn)
             before = await coverage(pid)
             series = await terms.concept(conn, "series", "wt-series")
             await terms.map_term(conn, "wt-char", await terms.concept(

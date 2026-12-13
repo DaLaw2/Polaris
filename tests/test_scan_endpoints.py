@@ -15,12 +15,12 @@ from polaris.jobs import worker  # noqa: E402
 from polaris.models import profiles  # noqa: E402
 from polaris.observation import api as observation_api  # noqa: E402
 
-COLL = "endpoint-test"
+COLL, COLL2 = "endpoint-test", "endpoint-test-two"
 Scan = observation_api.ScanJobRequest
 
 
 async def test_reindex(tmp: Path, pid: int, vid: int):
-    """One work is redone as a forced scan job under the active profile."""
+    """One work is redone as a forced scan job under its collection's profile."""
     (tmp / "a work").mkdir()
     await refused(observation_api.reindex_work(path=str(tmp / "a work")), 400)
     async with state.store.acquire() as conn:
@@ -41,6 +41,59 @@ async def test_reindex(tmp: Path, pid: int, vid: int):
           "else queues a forced scan job")
 
 
+async def jobs_of(ids):
+    async with state.store.acquire() as conn:
+        return [dict(r) for r in await conn.fetch(
+            "SELECT id, collection, path, params, model_profile_id FROM scan_jobs "
+            "WHERE id = ANY($1::bigint[]) ORDER BY id", ids)]
+
+
+async def test_profiles(tmp: Path, pid: int, vid: int):
+    """Each scan job runs under the profile of the collections it reaches."""
+    (tmp / "two" / "b work").mkdir(parents=True)
+    async with state.store.acquire() as conn:
+        other = await conn.fetchval("INSERT INTO model_profiles (name, maintained) "
+                                    "VALUES ('endpoint-other', TRUE) RETURNING id")
+        lone = await conn.fetchval("INSERT INTO model_profiles (name, maintained) "
+                                   "VALUES ('endpoint-lone', TRUE) RETURNING id")
+        await conn.execute("INSERT INTO model_profile_members VALUES ($1, $2, 1)", other, vid)
+        await conn.execute("INSERT INTO collections (name, root, profile_id) VALUES ($1, $2, $3)",
+                           COLL2, str(tmp / "two"), other)
+        await config.load_collections(conn)
+
+    a, b = str(tmp / "a work"), str(tmp / "two" / "b work")
+    made = await observation_api.create_scan_job(Scan(paths=[a, b]))
+    jobs = await jobs_of(made["job_ids"])
+    assert [(j["model_profile_id"], json.loads(j["params"])["paths"]) for j in jobs] == [
+        (pid, [a]), (other, [b])], jobs
+    assert all(j["collection"] is None and j["path"] is None for j in jobs)
+    made = await observation_api.create_scan_job(Scan(path=b))
+    assert [(j["model_profile_id"], j["path"]) for j in await jobs_of(made["job_ids"])] == [
+        (other, b)]
+    print("  ok  paths of collections bound to two profiles make one job per profile")
+
+    made = await observation_api.create_scan_job(Scan())
+    jobs = await jobs_of(made["job_ids"])
+    assert [j["model_profile_id"] for j in jobs] == [pid, other], jobs
+    assert all(j["collection"] is None and j["path"] is None for j in jobs)
+    print("  ok  a scan of everything makes one job per profile its searchable collections use")
+
+    made = await observation_api.scan_profile(other)
+    [job] = await jobs_of([made["job_id"]])
+    assert (job["model_profile_id"], job["collection"], job["path"]) == (other, None, None)
+    assert "paths" not in json.loads(job["params"])
+    await refused(observation_api.scan_profile(lone), 409, "profile_unbound")
+    await refused(observation_api.scan_profile(32000), 404, "profile_not_found")
+    print("  ok  a profile's scan covers its own collections; an unbound one is refused")
+
+    async with state.store.acquire() as conn:
+        await conn.execute("DELETE FROM scan_jobs")
+        await conn.execute("DELETE FROM collections WHERE name = $1", COLL2)
+        await conn.execute("DELETE FROM model_profiles WHERE id = ANY($1::smallint[])",
+                           [other, lone])
+        await config.load_collections(conn)
+
+
 async def main(tmp: Path) -> None:
     async with polaris_app.lifespan(polaris_app.app):
         assert state.engine is not None and state.entity_mgr is not None
@@ -49,28 +102,32 @@ async def main(tmp: Path) -> None:
     try:
         async with state.store.acquire() as conn:
             await conn.execute("DELETE FROM scan_jobs")
-            await conn.execute("INSERT INTO collections (name, root) VALUES ($1, $2) "
+            await conn.execute("INSERT INTO collections (name, root, profile_id) "
+                               "VALUES ($1, $2, (SELECT min(id) FROM model_profiles WHERE maintained)) "
                                "ON CONFLICT (name) DO UPDATE SET root = EXCLUDED.root",
                                COLL, str(tmp))
             await config.load_collections(conn)
-            pid = await profiles.active_profile(conn)
+            pid = await profiles.profile_for(conn)
             await conn.execute("DELETE FROM model_profile_members WHERE profile_id = $1", pid)
             vid = await profiles.model_version(conn, "endpoint-fake")
         await test_reindex(tmp, pid, vid)
 
         (tmp / "note.txt").write_text("x")
-        for req, status in ((Scan(collection=COLL, profile="no-such-profile"), 404),
+        for req, status in ((Scan(collection="no-such-collection"), 404),
                             (Scan(path="/nowhere"), 400),
                             (Scan(paths=[str(tmp / "note.txt")]), 400), (Scan(paths=[]), 400)):
             await refused(observation_api.create_scan_job(req), status)
-        print("  ok  unknown profiles, outside paths and non-works are refused")
+        print("  ok  unknown collections, outside paths and non-works are refused")
+
+        await test_profiles(tmp, pid, vid)
 
         made = await observation_api.create_scan_job(Scan(paths=[str(tmp / "a work")], force=True))
-        got = await observation_api.get_scan_job(made["job_id"])
+        [one_id] = made["job_ids"]
+        got = await observation_api.get_scan_job(one_id)
         assert got["paths"] == [str(tmp / "a work")] and got["force"] is True, got
         assert got["collection"] is None and got["model_profile_id"] == pid
         made = await observation_api.create_scan_job(Scan(collection=COLL))
-        job_id = made["job_id"]
+        [job_id] = made["job_ids"]
         one = await observation_api.get_scan_job(job_id)
         assert made["state"] == one["state"] == "queued" and one["done"] == 0
         assert one["total"] is None and one["paths"] is None
@@ -157,7 +214,9 @@ async def main(tmp: Path) -> None:
             await conn.execute(
                 "DELETE FROM model_profile_members m USING model_versions v "
                 "WHERE v.id = m.model_version_id AND v.backend = 'endpoint-fake'")
-            await conn.execute("DELETE FROM collections WHERE name = $1", COLL)
+            await conn.execute("DELETE FROM collections WHERE name = ANY($1::text[])",
+                               [COLL, COLL2])
+            await conn.execute("DELETE FROM model_profiles WHERE name LIKE 'endpoint-%'")
             await config.load_collections(conn)
         await state.store.close()
     print("all scan endpoint checks passed")

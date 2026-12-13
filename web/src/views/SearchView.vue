@@ -67,11 +67,23 @@ const drawer = ref(null)
 const reading = ref(null)
 const openError = ref('')
 
-const { f, buildParams, toQuery, fromQuery, workHref, readHref, similarHref, filterHref } = useSearchUrl({
+const { f, buildParams, toQuery, fromQuery, workHref, readHref, similarHref, filterHref, profileHref } = useSearchUrl({
   page, pageSize, similarRef, similarMode, view, checkJob, near, selectedWork, reading,
 })
 
 const links = { workHref, readHref, similarHref, filterHref }
+
+async function loadVocabulary() {
+  const q = f.profile ? `?profile=${encodeURIComponent(f.profile)}` : ''
+  vocabulary.value = await (await fetch(`/api/vocabulary${q}`)).json()
+}
+
+function selectProfile(id) {
+  f.profile = String(id)
+  f.collection = []
+  search(true)
+  loadVocabulary().catch(e => console.error('Failed to load vocabulary:', e))
+}
 
 const SIDEBAR_KEY = 'polaris:sidebar'
 const sidebarOpen = ref(localStorage.getItem(SIDEBAR_KEY) === '1')
@@ -164,6 +176,7 @@ const activeChips = computed(() => {
   const out = []
   for (const t of f.tags) out.push({ label: tr(t), raw: t, dim: 'tags', kind: 'tag' })
   for (const t of f.notTags) out.push({ label: '− ' + tr(t), raw: t, dim: 'notTags', kind: 'not' })
+  if (f.title) out.push({ label: `名稱: ${f.title}`, raw: f.title, dim: 'title', kind: 'text' })
   for (const s of SECTIONS) {
     if (s.kind === 'text') {
       if (f[s.key]) out.push({ label: `${s.label}: ${NAMES[s.key]?.[f[s.key]] || f[s.key]}`, raw: f[s.key], dim: s.key, kind: 'text' })
@@ -206,9 +219,11 @@ function syncUrl() {
 
 watch(() => route.query, async q => {
   if (same(q, toQuery())) return
+  const prevProfile = f.profile
   applying = true
   fromQuery(q)
   applying = false
+  if (f.profile !== prevProfile) loadVocabulary().catch(e => console.error('Failed to load vocabulary:', e))
   await search()
 })
 
@@ -473,10 +488,12 @@ function goPage(n) {
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
-function addTerm(tag, negate) {
-  const target = negate ? f.notTags : f.tags
-  if (!target.includes(tag)) target.push(tag)
-  search(true)
+function applyPick(row) {
+  if (row.category === 'title') return setText('title', row.value)
+  if (row.negate) return excludeFacet(row.category, row.value)
+  const cur = row.category === 'general' ? f.tags : f[row.category]
+  if (Array.isArray(cur) ? cur.includes(row.value) : cur === row.value) return
+  toggleFacet(row.category, row.value)
 }
 
 let detailSeq = 0
@@ -511,20 +528,19 @@ function filterBy(dim, value) {
 
 onMounted(async () => {
   await loadEnums()
+  const entry = { ...route.query }
+  fromQuery(entry)
   try {
-    const [s, t, v] = await Promise.all([
+    const [s, t] = await Promise.all([
       fetch('/api/stats'),
       fetch('/api/translations'),
-      fetch('/api/vocabulary'),
+      loadVocabulary(),
     ])
     stats.value = await s.json()
     tagTranslations.value = await t.json()
-    vocabulary.value = await v.json()
   } catch (e) {
     console.error('Failed to load metadata:', e)
   }
-  const entry = { ...route.query }
-  fromQuery(entry)
   if (entry.read) reading.value = { path: entry.read, title: '' }
   await search()
   if (entry.work) await showDetail({ folder_path: entry.work })
@@ -533,7 +549,7 @@ onMounted(async () => {
 
 <template>
   <div :class="['shell', 'search', { collapsed: !sidebarOpen }]">
-    <ProfileSidebar />
+    <ProfileSidebar :current="f.profile" :profile-href="profileHref" @select="selectProfile" />
 
     <div class="app" @click="searchBox.close()" @contextmenu="e => e.target.closest('input, textarea, a') || e.preventDefault()">
     <header>
@@ -548,7 +564,7 @@ onMounted(async () => {
         <span class="sub" v-if="stats">{{ stats.total_works }} 作品</span>
       </div>
 
-      <TagSearchBox ref="searchBox" :vocabulary="vocabulary" :loading="loading" @add="addTerm" />
+      <TagSearchBox ref="searchBox" :vocabulary="vocabulary" :loading="loading" @pick="applyPick" />
 
       <label class="mode-toggle viewswitch">
         <span :class="{ on: view === 'works' }" @click="setView('works')">作品</span>

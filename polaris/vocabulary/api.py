@@ -11,7 +11,7 @@ from polaris import state
 from polaris.derivation import derive
 from polaris.jobs import worker
 from polaris.search import queries
-from polaris.search.engine import FILTER_KINDS
+from polaris.search.engine import scope
 from polaris.shared.errors import refuse
 from polaris.vocabulary import terms as terms_module
 from polaris.vocabulary.service import record_claim
@@ -431,7 +431,7 @@ async def _work_claims(conn, work_id: int) -> dict:
 
 @router.get("/api/works/{work_id}/claims")
 async def work_claims(work_id: int):
-    """A work's claims, field by field, in the active profile."""
+    """A work's claims, field by field, in the profile of its collection."""
     async with state.store.acquire() as conn:
         return await _work_claims(conn, work_id)
 
@@ -520,7 +520,7 @@ async def list_works(
         filter: Literal["untyped", "no_artist", "claimed", "negated"] | None = None,
         concept: int | None = None, q: str | None = None,
         limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)):
-    """Works in the active profile, narrowed by a filter, a concept they
+    """Works, each in its collection's profile, narrowed by a filter, a concept they
     carry, and text in the title or path; `total` counts past the page."""
     sql = (_WORK_FILTERS[filter] if filter else "TRUE") + """
         AND ($1::int IS NULL OR w.id IN (SELECT work_id FROM work_claims_ranked
@@ -620,12 +620,16 @@ async def _drop_concept(conn, concept_id: int) -> None:
 
 
 async def _queue_derive(conn, works) -> list[int]:
-    """Queue a re-derive of these works for every maintained profile."""
+    """Queue a re-derive of these works, one job per profile their
+    collections are bound to."""
     if not works:
         return []
-    return [await worker.enqueue_derive(conn, p["id"], works)
-            for p in await conn.fetch(
-                "SELECT id FROM model_profiles WHERE maintained ORDER BY id")]
+    return [await worker.enqueue_derive(conn, r["profile_id"], r["works"])
+            for r in await conn.fetch(
+                "SELECT c.profile_id, array_agg(i.id) AS works "
+                "FROM work_identity i JOIN collections c ON c.name = i.collection "
+                "WHERE i.id = ANY($1::int[]) "
+                "GROUP BY c.profile_id ORDER BY c.profile_id", list(works))]
 
 
 async def _rederive_concept(conn, concept_id: int) -> list[int]:
@@ -856,8 +860,10 @@ async def resolve_name(name: str = Query(...), kind: str | None = None):
 
 
 @router.get("/api/vocabulary")
-async def vocabulary(collection: str | None = Query(None)):
-    """Every tag a search in this library could actually land on.
+async def vocabulary(collection: str | None = Query(None),
+                     profile: int | None = Query(None)):
+    """Every value a search in this library could actually land on, counted
+    over the profile's collections; no profile is the default one.
 
     What the box suggests has to be what the library holds. Suggesting
     from the translation table instead offers terms most of which match no
@@ -865,53 +871,108 @@ async def vocabulary(collection: str | None = Query(None)):
     name yet — every character tag among them. A name is a display
     detail; existing is not.
 
-    `works` is what orders the list, because a term on 200 works is a
-    better guess at what someone typing three letters meant than a term
-    on one.
+    One row per value a search page filter can take, keyed by the filter
+    it goes to: `category` is a facet key (`artist`, `series`,
+    `copyright`, `character`, `general`, an enum, `collection`) and
+    `value` is what that facet sets. `zh` is the Chinese name, `aliases`
+    the other spellings that name the same thing, and `works` how many
+    works carry it, which orders the list.
+
+    Column values (artist, series, the enums, the collection) come from
+    the works themselves. A tag a model filed, or a person claimed, as an
+    artist folds into the artist it names, or stays an artist of its own
+    (a co-author); a tag that names a curated concept folds into the
+    concept's slug with all its terms as aliases. Other tags go to
+    `general`.
     """
     async with state.store.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT t.tag, t.category,
-                   COUNT(DISTINCT t.work_id) AS works,
-                   e.display_zh
-            FROM effective_tags t
-            JOIN work_search w ON w.id = t.work_id
-            LEFT JOIN tag_translations e ON e.tag = t.tag
-            WHERE ($1::text IS NULL OR w.collection = $1)
-              AND t.visible
-            GROUP BY t.tag, t.category, e.display_zh
-            ORDER BY COUNT(DISTINCT t.work_id) DESC
-            """,
-            collection)
-        fields = await conn.fetch(
-            """
-            SELECT t.term, c.kind, c.slug,
-                   concept_display_zh(c.id) AS name,
-                   (SELECT COUNT(DISTINCT cr.work_id)
-                    FROM work_claims_ranked cr
-                    WHERE cr.field = c.kind AND cr.concept_id = c.id) AS works
-            FROM term_map t
-            JOIN concepts c ON c.id = t.concept_id
-            WHERE c.kind = ANY($1::text[])
-            """,
-            list(FILTER_KINDS))
+        _, _, own = await scope(conn, None, profile)
+        columns = await conn.fetch(_VOCAB_COLUMNS_SQL, collection, own)
+        tags = await conn.fetch(_VOCAB_TAGS_SQL, collection, own)
 
-    seen: set[str] = set()
-    out = [
-        {"tag": r["tag"], "category": r["category"], "works": r["works"],
-         "zh": r["display_zh"], "key": r["tag"]}
-        for r in rows
-    ]
-    for r in fields:
-        if r["term"] in seen or not r["works"]:
+    out: dict[tuple[str, str], dict] = {}
+    for r in columns:
+        out[(r["field"], r["value"])] = {
+            "category": r["field"], "value": r["value"], "zh": r["zh"],
+            "works": r["works"], "aliases": list(r["aliases"])}
+    artists = {n.lower(): row for row in out.values()
+               if row["category"] == "artist"
+               for n in (row["value"], *row["aliases"])}
+    for r in tags:
+        value, category = r["value"], r["category"]
+        aliases = [a for a in r["aliases"] if a != value]
+        if category == "artist" and value.lower() in artists:
+            row = artists[value.lower()]
+            row["aliases"] += [a for a in (value, *aliases)
+                               if a != row["value"] and a not in row["aliases"]]
             continue
-        seen.add(r["term"])
-        out.append({"tag": r["term"], "category": r["kind"],
-                    "works": r["works"], "zh": r["name"],
-                    "key": f"{r['kind']}:{r['slug']}"})
-    out.sort(key=lambda x: -x["works"])
-    return out
+        if category not in ("character", "copyright", "artist"):
+            category = "general"
+        row = out.get((category, value))
+        if row is None:
+            out[(category, value)] = {"category": category, "value": value,
+                                      "zh": r["zh"], "works": r["works"],
+                                      "aliases": aliases}
+        else:
+            row["works"] = max(row["works"], r["works"])
+            row["zh"] = row["zh"] or r["zh"]
+    return sorted(out.values(), key=lambda x: (-x["works"], x["category"], x["value"]))
+
+
+_VOCAB_COLUMNS_SQL = """
+    WITH w AS MATERIALIZED (
+        SELECT artist, series, language, rating, color_mode, work_type, collection
+        FROM work_search
+        WHERE ($1::text IS NULL OR collection = $1)
+          AND collection = ANY($2::text[])),
+    v AS (
+        SELECT f.field, f.value, COUNT(*) AS works
+        FROM w CROSS JOIN LATERAL (VALUES
+            ('artist', w.artist), ('series', w.series),
+            ('language', w.language), ('rating', w.rating),
+            ('color_mode', w.color_mode), ('work_type', w.work_type),
+            ('collection', w.collection)) AS f(field, value)
+        WHERE f.value <> ''
+        GROUP BY f.field, f.value)
+    SELECT v.field, v.value, v.works, concept_display_zh(c.id) AS zh,
+           ARRAY(SELECT t.term FROM term_map t
+                 WHERE t.concept_id = c.id AND t.term <> v.value
+                 ORDER BY t.term) AS aliases
+    FROM v LEFT JOIN concepts c ON c.kind = v.field AND c.slug = v.value
+"""
+
+_VOCAB_TAGS_SQL = """
+    WITH tv AS (
+        SELECT DISTINCT ON (c.kind, x.term) c.kind, x.term, c.id, c.slug
+        FROM concepts c
+        CROSS JOIN LATERAL (
+            SELECT lower(c.slug) AS term
+            UNION SELECT lower(t.term) FROM term_map t
+                  WHERE t.concept_id = c.id AND NOT t.search_only) x
+        WHERE c.kind IN ('tag', 'character', 'artist', 'series')
+        ORDER BY c.kind, x.term, c.id)
+    SELECT g.value, g.category, g.works,
+           ARRAY(SELECT DISTINCT a FROM unnest(g.aliases || ARRAY(
+                     SELECT t.term FROM term_map t
+                     WHERE t.concept_id = g.concept_id)) a
+                 ORDER BY a) AS aliases,
+           COALESCE(concept_display_zh(g.concept_id), g.zh) AS zh
+    FROM (
+        SELECT COALESCE(tv.slug, t.tag) AS value, t.category,
+               MIN(tv.id) AS concept_id, MIN(e.display_zh) AS zh,
+               COUNT(DISTINCT t.work_id) AS works,
+               array_agg(DISTINCT t.tag) AS aliases
+        FROM effective_tags t
+        JOIN work_search w ON w.id = t.work_id
+        LEFT JOIN tv ON tv.term = lower(t.tag)
+                    AND tv.kind = CASE t.category WHEN 'general' THEN 'tag'
+                                                  WHEN 'copyright' THEN 'series'
+                                                  ELSE t.category END
+        LEFT JOIN tag_translations e ON e.tag = t.tag
+        WHERE ($1::text IS NULL OR w.collection = $1)
+          AND w.collection = ANY($2::text[]) AND t.visible
+        GROUP BY COALESCE(tv.slug, t.tag), t.category) g
+"""
 
 
 @router.get("/api/translations")

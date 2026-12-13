@@ -58,6 +58,47 @@ MIGRATIONS: tuple[Migration, ...] = (
         sql="ALTER TABLE scan_jobs ADD COLUMN IF NOT EXISTS "
             "progress_at TIMESTAMPTZ",
     ),
+    Migration(
+        version="0003",
+        note="Each collection is bound to a model profile, the active one "
+             "until changed; derived rows of any other profile are dropped, "
+             "and the single active profile goes.",
+        settled="SELECT NOT EXISTS (SELECT 1 FROM information_schema.columns "
+                "WHERE table_schema = 'public' "
+                "AND table_name = 'model_profiles' AND column_name = 'active')",
+        counts="""
+SELECT (SELECT count(*) FROM collections)
+     + (SELECT count(*) FROM derived.work_search ws
+        WHERE NOT EXISTS (SELECT 1 FROM model_profiles p
+                          JOIN collections c ON c.name = ws.collection
+                          WHERE p.active AND p.id = ws.profile_id))
+""",
+        sql="""
+ALTER TABLE collections ADD COLUMN IF NOT EXISTS
+    profile_id SMALLINT REFERENCES model_profiles(id);
+UPDATE collections
+SET profile_id = (SELECT id FROM model_profiles WHERE active)
+WHERE profile_id IS NULL;
+ALTER TABLE collections ALTER COLUMN profile_id SET NOT NULL;
+
+DELETE FROM derived.work_search ws
+WHERE NOT EXISTS (SELECT 1 FROM collections c
+                  WHERE c.name = ws.collection AND c.profile_id = ws.profile_id);
+DELETE FROM derived.work_tags t
+WHERE NOT EXISTS (SELECT 1 FROM derived.work_search ws
+                  WHERE ws.profile_id = t.profile_id AND ws.id = t.work_id);
+DELETE FROM derived.work_model_claims m
+WHERE NOT EXISTS (SELECT 1 FROM derived.work_search ws
+                  WHERE ws.profile_id = m.profile_id AND ws.id = m.work_id);
+
+DROP VIEW IF EXISTS work_tags, work_model_claims, work_search CASCADE;
+DROP FUNCTION IF EXISTS active_profile_id();
+DROP INDEX IF EXISTS idx_model_profiles_active;
+ALTER TABLE model_profiles
+    DROP CONSTRAINT IF EXISTS model_profiles_active_maintained,
+    DROP COLUMN IF EXISTS active;
+""",
+    ),
 )
 
 

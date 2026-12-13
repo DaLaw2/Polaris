@@ -52,7 +52,8 @@ async def cleanup(conn) -> None:
 
 async def absence_fixture(conn) -> None:
     await cleanup(conn)
-    await conn.execute("INSERT INTO collections (name, root) VALUES ($1, $2)", GONE, ROOT)
+    await conn.execute("INSERT INTO collections (name, root, profile_id) "
+                       "VALUES ($1, $2, (SELECT min(id) FROM model_profiles WHERE maintained))", GONE, ROOT)
     run = await ingest.begin_run(conn, params={"test": "test_copies"})
     for path, medium in ((FOLDER, "image"), (CLIP, "video")):
         wid = await conn.fetchval("INSERT INTO works (content_key) VALUES ($1) "
@@ -211,7 +212,8 @@ async def main() -> None:
             test_near_groups()
             trash.recycle = lambda path, size: shutil.rmtree(path)
             await cleanup(conn)
-            await conn.execute("INSERT INTO collections (name, root) VALUES ($1, $2)",
+            await conn.execute("INSERT INTO collections (name, root, profile_id) "
+                       "VALUES ($1, $2, (SELECT min(id) FROM model_profiles WHERE maintained))",
                                COLL, str(tmp))
             await config.load_collections(conn)
             run = await ingest.begin_run(conn, params={"test": "test_copies"})

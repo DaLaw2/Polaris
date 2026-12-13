@@ -48,6 +48,33 @@
   font-variant-numeric: tabular-nums; min-width: 2.5em; text-align: right;
 }
 .search .ac-row.on .ac-cat, .search .ac-row.on .ac-n { color: rgba(255,255,255,.8); }
+.search .ac .ac-row { align-items: center; }
+.search .ac-list { max-height: min(17.6rem, calc(100vh - 11rem)); overflow-y: auto; overscroll-behavior: contain; }
+.search .ac-list::-webkit-scrollbar { width: 6px; }
+.search .ac-list::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
+.search .ac-label {
+  flex: 1; min-width: 0; line-height: 1.35rem; height: 1.35rem;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.search .ac-label .ac-en { margin-left: 0.5rem; }
+.search .ac-neg { color: var(--red); font-size: 0.75rem; margin-right: 0.4rem; }
+.search .ac-row.on .ac-neg { color: inherit; }
+.search .ac-cat { flex-shrink: 0; min-width: 3.4em; text-align: center; }
+.search .ac-n { flex-shrink: 0; }
+.search .ac-artist { background: var(--accent-soft2); border-color: transparent; color: var(--accent2); }
+.search .ac-series { background: var(--orange-soft); border-color: transparent; color: var(--orange); }
+.search .ac-copyright { background: var(--green-soft); border-color: transparent; color: var(--green); }
+.search .ac-character { background: var(--pink-soft); border-color: transparent; color: var(--pink); }
+.search .ac-general, .search .ac-language, .search .ac-color_mode,
+.search .ac-rating, .search .ac-work_type, .search .ac-collection {
+  background: var(--slate-soft); border-color: transparent;
+}
+.search .ac-row.on .ac-cat { background: rgba(255,255,255,.14); border-color: transparent; }
+.search .ac-name { border-top: 1px solid var(--border); color: var(--text2); }
+.search .ac-name.alone { border-top: 0; }
+.search .ac-name b { color: var(--text); font-weight: 600; }
+.search .ac-name.on, .search .ac-name.on b { color: var(--on-accent); }
+.search .ac-icon { width: 0.9em; height: 0.9em; vertical-align: -0.1em; margin-right: 0.45rem; }
 .search .head-actions { display: flex; gap: 0.5rem; margin-left: auto; }
 .search .select { padding: 0.5rem 0.6rem; }
 .search .icon {

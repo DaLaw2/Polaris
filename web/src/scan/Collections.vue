@@ -19,9 +19,10 @@ const poll = usePoll()
 const toast = useToast()
 const router = useRouter()
 
-const active = computed(() => props.profiles.find(p => p.active)?.name || '')
 const url = name => `/api/collections/${encodeURIComponent(name)}`
 const leaf = p => p.split(/[\\/]/).filter(Boolean).pop() || p
+const usable = computed(() => props.profiles.filter(p => p.maintained))
+const profileName = id => props.profiles.find(p => p.id === id)?.name || '—'
 
 const order = ref([])
 watch(collections, list => { order.value = [...list] }, { immediate: true })
@@ -97,7 +98,7 @@ async function remove(c) {
     toast.undo(`已移除「${c.name}」`, async () => {
       await api('/api/collections', {
         method: 'POST',
-        body: { name: c.name, root: c.root, searchable: c.searchable, ordinal: c.ordinal },
+        body: { name: c.name, root: c.root, searchable: c.searchable, ordinal: c.ordinal, profile: c.profile_id },
       })
       await reload()
     })
@@ -123,14 +124,13 @@ const PICK = {
   check: { title: '檢查重複', mode: 'check', submit: '檢查重複' },
 }
 
-const reg = reactive({ profile: '', force: false })
-watch(active, a => { reg.profile ||= a }, { immediate: true })
+const reg = reactive({ force: false })
 
 async function picked(paths) {
   const { kind, c } = picker.value
   picker.value = null
   if (kind === 'add') {
-    adding.value = { root: paths[0], name: leaf(paths[0]) }
+    adding.value = { root: paths[0], name: leaf(paths[0]), profile: usable.value[0]?.id ?? null }
     await nextTick()
     document.querySelector('.admin .col-add input')?.select()
   } else if (kind === 'relocate') {
@@ -140,13 +140,13 @@ async function picked(paths) {
     if (r && moving.value?.name === c.name) Object.assign(moving.value, r)
     else if (!r) moving.value = null
   } else if (kind === 'register') {
-    await scan({ paths, profile: reg.profile || null, force: reg.force })
+    await scan({ paths, force: reg.force })
   } else {
     await run(async () => {
       const r = await api('/api/check/jobs', { method: 'POST', body: { paths } })
-      queued(`檢查重複 #${r.job_id} 已排入`, {
+      queued(`檢查重複 ${ids(r)} 已排入`, {
         label: '在搜尋頁開啟',
-        run: () => router.push({ path: '/search', query: { view: 'check', job: r.job_id } }),
+        run: () => router.push({ path: '/search', query: { view: 'check', job: r.job_ids[0] } }),
       })
     })
   }
@@ -162,21 +162,23 @@ function queued(text, action) {
 function scan(body) {
   return run(async () => {
     const r = await api('/api/scan/jobs', { method: 'POST', body })
-    queued(`掃描 #${r.job_id} 已排入`)
+    queued(`掃描 ${ids(r)} 已排入`)
     return r
   })
 }
 
-const rescan = c => scan({ collection: c.name, profile: null, force: false })
+const ids = r => r.job_ids.map(id => `#${id}`).join('、')
+
+const rescan = c => scan({ collection: c.name, force: false })
 
 function openRescan(c) {
   rescanning.value = rescanning.value?.name === c.name
     ? null
-    : { name: c.name, profile: active.value, force: false }
+    : { name: c.name, force: false }
 }
 async function rescanWith() {
   const o = rescanning.value
-  if (await scan({ collection: o.name, profile: o.profile || null, force: o.force })) {
+  if (await scan({ collection: o.name, force: o.force })) {
     rescanning.value = null
   }
 }
@@ -186,10 +188,24 @@ async function add() {
   const name = a.name.trim()
   if (!name) return toast.bad('名稱不能空白')
   await run(async () => {
-    await api('/api/collections', { method: 'POST', body: { name, root: a.root } })
+    await api('/api/collections', { method: 'POST', body: { name, root: a.root, profile: a.profile } })
     adding.value = null
     await reload()
     toast.ok(`已新增「${name}」`)
+  })
+}
+
+const binding = ref(null)
+function pickProfile(c, id) {
+  binding.value = id === c.profile_id ? null : { name: c.name, profile: id }
+}
+async function rebind() {
+  const b = binding.value
+  await run(async () => {
+    const r = await api(url(b.name), { method: 'PATCH', body: { profile: b.profile } })
+    binding.value = null
+    await reload()
+    queued(`「${b.name}」已改用「${profileName(b.profile)}」，工作 ${ids(r)} 已排入`)
   })
 }
 
@@ -215,13 +231,18 @@ async function relocate() {
 
     <div class="col-strip col-add" v-if="adding">
       <label>名稱 <input v-model="adding.name" @keydown.enter="add" @keydown.esc="adding = null" /></label>
+      <label>設定檔
+        <select v-model="adding.profile">
+          <option v-for="p in usable" :key="p.id" :value="p.id">{{ p.name }}</option>
+        </select>
+      </label>
       <span class="lit-c">{{ adding.root }}</span>
       <button class="btn quiet sm" @click="adding = null">取消</button>
       <button class="btn primary sm" @click="add">新增收藏庫</button>
     </div>
 
     <div class="row-g row-h col-row">
-      <span></span><span>名稱</span><span>位置</span>
+      <span></span><span>名稱</span><span>位置</span><span>設定檔</span>
       <span class="num-c">作品</span><span>搜尋</span><span></span>
     </div>
 
@@ -238,6 +259,12 @@ async function relocate() {
           </template>
         </span>
         <span class="lit-c col-root" :title="c.root">{{ c.root }}</span>
+        <select class="col-prof" aria-label="設定檔"
+                :value="binding?.name === c.name ? binding.profile : c.profile_id"
+                @change="e => pickProfile(c, Number(e.target.value))">
+          <option v-for="p in usable" :key="p.id" :value="p.id">{{ p.name }}</option>
+          <option v-if="!usable.some(p => p.id === c.profile_id)" :value="c.profile_id">{{ profileName(c.profile_id) }}</option>
+        </select>
         <span class="num-c">{{ c.works ? n(c.works) : '—' }}</span>
         <Switch :model-value="c.searchable" title="列入搜尋與全部重新掃描"
                 @update:model-value="v => searchable(c, v)" />
@@ -273,9 +300,14 @@ async function relocate() {
                      :disabled="moving.sampled === null" :run="relocate" />
       </div>
 
+      <div class="col-strip" v-if="binding?.name === c.name">
+        <span class="col-note">改用「{{ profileName(binding.profile) }}」會排掃描補分數，掃完重新計算；完成前這個收藏庫的作品暫時沒有標籤</span>
+        <button class="btn quiet sm" @click="binding = null">取消</button>
+        <ArmedButton class="sm" label="改用" confirm="確定改用？" busy-label="排入中" :run="rebind" />
+      </div>
+
       <div class="col-strip col-opts" v-if="rescanning?.name === c.name">
-        <ScanOptions v-model:profile="rescanning.profile" v-model:force="rescanning.force"
-                     :profiles="profiles" open />
+        <ScanOptions v-model:force="rescanning.force" open />
         <button class="btn quiet sm" @click="rescanning = null">取消</button>
         <button class="btn primary sm" @click="rescanWith">重新掃描</button>
       </div>
@@ -285,21 +317,22 @@ async function relocate() {
 
     <Picker v-if="picker" v-bind="PICK[picker.kind]" :start="picker.start"
             :collections="collections" @close="picker = null" @pick="picked">
-      <ScanOptions v-if="picker.kind === 'register'" v-model:profile="reg.profile"
-                   v-model:force="reg.force" :profiles="profiles" />
+      <ScanOptions v-if="picker.kind === 'register'" v-model:force="reg.force" />
     </Picker>
   </div>
 </template>
 
 <style>
 .admin .card.cols { overflow: visible; }
-.admin .col-row { grid-template-columns: 16px minmax(7rem, 1fr) minmax(0, 2.4fr) 5rem 3rem 18rem; }
+.admin .col-row { grid-template-columns: 16px minmax(7rem, 1fr) minmax(0, 2.4fr) 9rem 5rem 3rem 18rem; }
 .admin .col-row[draggable=true] { cursor: grab; }
 .admin .col-grip { color: var(--text3); user-select: none; }
 .admin .col-name { display: flex; align-items: center; gap: var(--s-2); min-width: 0; }
 .admin .col-name b { font-weight: 500; font-size: var(--fs-md); }
 .admin .col-name input { width: 100%; height: 28px; }
 .admin .col-root { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.admin .col-prof { width: 100%; height: 28px; }
+.admin .col-note { flex: 1; min-width: 12rem; }
 .admin .col-split { display: inline-flex; }
 .admin .col-split .btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .admin .col-split .btn:last-child { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: 0; padding: 0 8px; }

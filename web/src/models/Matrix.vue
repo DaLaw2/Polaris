@@ -186,7 +186,7 @@ async function remove(m) {
                    :class="['num', { dirty: paramDirty(name) && !paramBad(name), bad: paramDirty(name) && paramBad(name) }]" />
           </label>
           <span v-if="cat === 'embedding' && embedders !== 1" class="badge orange"
-                title="使用中的設定檔需要剛好一個向量模型">{{ embedders ? `${embedders} 個` : '未指定' }}</span>
+                title="收藏庫使用的設定檔需要剛好一個向量模型">{{ embedders ? `${embedders} 個` : '未指定' }}</span>
         </div>
 
         <template v-for="m in members" :key="m.backend">

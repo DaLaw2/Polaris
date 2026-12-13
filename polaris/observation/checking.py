@@ -2,8 +2,8 @@
 
 Two tiers and one question. An identical `content_key` is an answer with
 no model in it, so it is settled first and the card never sees the item;
-what is left is embedded once and compared with the work vectors of the
-active profile's embedding model.
+what is left is embedded once and compared with the work vectors of a
+model profile's embedding model.
 
 Nothing here writes a work: the moment a check wrote to `works` the answer
 to "is this new" would be "no, you just added it".
@@ -39,17 +39,18 @@ def _bytes(path: Path) -> int | None:
         return None
 
 
-async def freeze(conn, paths: list[str]) -> dict:
-    """What a check runs with: the items, the active profile's embedding
-    model and its `check:near`."""
+async def freeze(conn, paths: list[str], profile: int) -> dict:
+    """What a check runs with: the items, the profile's embedding model
+    and its `check:near`."""
     row = await conn.fetchrow(
         "SELECT v.id, v.backend FROM model_profile_roles r "
         "JOIN model_versions v ON v.id = r.model_version_id "
-        "WHERE r.profile_id = active_profile_id() AND r.role = 'embedding' "
-        "ORDER BY v.id LIMIT 1")
+        "WHERE r.profile_id = $1 AND r.role = 'embedding' "
+        "ORDER BY v.id LIMIT 1", profile)
     if row is None:
-        raise ValueError("the active model profile has no embedding model")
-    near = (await tuning.params(conn, {"check:near": 0.92}))["check:near"]
+        raise ValueError("the model profile has no embedding model")
+    near = (await tuning.profile_params(
+        conn, profile, {"check:near": 0.92}))["check:near"]
     return {"paths": list(paths), "version": dict(row), "near": near}
 
 
