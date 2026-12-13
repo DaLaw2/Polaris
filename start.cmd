@@ -30,23 +30,33 @@ if not exist web\node_modules (
 )
 echo [ok] node
 
-where wslc >nul 2>&1 || (echo [!!] wslc is not on PATH. Update WSL: wsl --update & goto fail)
-echo [ok] wslc
+where podman >nul 2>&1 || (echo [!!] podman is not on PATH. Install Podman Desktop and create a machine. & goto fail)
+podman info >nul 2>&1 && goto podman_ok
+for /f "delims=" %%m in ('podman machine list --format "{{.Name}}"') do (
+    echo [..] starting podman machine %%m
+    podman machine start %%m >nul 2>&1
+    goto podman_up
+)
+echo [!!] no podman machine. Create one in Podman Desktop. & goto fail
+:podman_up
+podman info >nul 2>&1 || (echo [!!] the podman machine would not start & goto fail)
+:podman_ok
+echo [ok] podman
 
-wslc exec polaris-pg pg_isready -q -U postgres -d polaris >nul 2>&1 && goto pg_ready
+podman exec polaris-pg pg_isready -q -U postgres -d polaris >nul 2>&1 && goto pg_ready
 echo [..] starting the database
-wslc start polaris-pg >nul 2>&1 || (
+podman start polaris-pg >nul 2>&1 || (
     set "PGPW=polaris"
     set "BACKUP_DIR=%CD%\data\backups"
     for /f "usebackq tokens=1,* delims==" %%a in (".env") do (
         if "%%a"=="POSTGRES_PASSWORD" set "PGPW=%%b"
         if "%%a"=="POLARIS_BACKUP_DIR" set "BACKUP_DIR=%%b"
     )
-    call :create_pg || (echo [!!] wslc could not create the database container & goto fail)
+    call :create_pg || (echo [!!] podman could not create the database container & goto fail)
 )
 set /a tries=0
 :wait_pg
-wslc exec polaris-pg pg_isready -q -U postgres -d polaris >nul 2>&1 && goto pg_ready
+podman exec polaris-pg pg_isready -q -U postgres -d polaris >nul 2>&1 && goto pg_ready
 set /a tries+=1
 if %tries% geq 60 (echo [!!] The database did not become ready within 2 minutes. & goto fail)
 ping -n 3 127.0.0.1 >nul
@@ -94,11 +104,11 @@ exit /b 0
 
 :create_pg
 if not exist "%BACKUP_DIR%\wal" mkdir "%BACKUP_DIR%\wal"
-wslc run -d --name polaris-pg --shm-size 1g --stop-signal SIGINT --stop-timeout 60 -p 5432:5432 ^
+podman run -d --name polaris-pg --shm-size 1g --stop-signal SIGINT --stop-timeout 60 -p 127.0.0.1:5432:5432 ^
     -v polaris_pgdata:/var/lib/postgresql/data -v "%BACKUP_DIR%:/backup" ^
     -e "POSTGRES_PASSWORD=%PGPW%" -e POSTGRES_DB=polaris ^
     --health-cmd "pg_isready -U postgres -d polaris" --health-interval 5s --health-timeout 5s --health-retries 10 ^
-    pgvector/pgvector@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f ^
+    docker.io/pgvector/pgvector@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f ^
     postgres -c shared_buffers=2GB -c effective_cache_size=5GB -c work_mem=32MB -c maintenance_work_mem=1GB ^
     -c max_wal_size=8GB -c min_wal_size=1GB -c checkpoint_timeout=15min -c checkpoint_completion_target=0.9 ^
     -c wal_compression=lz4 -c default_toast_compression=lz4 -c random_page_cost=4 -c jit=off ^
