@@ -108,6 +108,24 @@ async def check_claims(a, b):
         await refused(call, status, code)
     print("  ok  claims per field: create, add, replace, clear, negate, restore; bad ones refused")
 
+    tags = ("SELECT xmin::text, category, tag, freq_ratio, avg_score "
+            "FROM derived.work_tags WHERE work_id = $1 ORDER BY category, tag")
+    rest = ("SELECT 'c', field || ':' || concept_id FROM derived.work_model_claims WHERE work_id = $1 "
+            "UNION ALL SELECT 's', concat_ws(',', ws.*) FROM derived.work_search ws WHERE id = $1 "
+            "UNION ALL SELECT 'e', concat_ws(',', e.*) FROM effective_tags e WHERE work_id = $1 "
+            "ORDER BY 1, 2")
+    async with state.store.acquire() as conn:
+        before = await conn.fetch(tags, a)
+    added = await claim(a, field="artist", value="wt-artist3", create=True)
+    async with state.store.acquire() as conn:
+        assert await conn.fetch(tags, a) == before
+        edited = await conn.fetch(rest, a)
+        async with conn.transaction():
+            await derive.derive_works(conn, [a])
+        assert await conn.fetch(rest, a) == edited
+    await api.drop_work_claim(a, added["claim_id"])
+    print("  ok  a claim leaves the model tags unwritten and matches a full re-derive")
+
 
 async def check_list(a, b, e, series_id):
     async def ids(**kw):

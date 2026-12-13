@@ -315,6 +315,8 @@ _FREQ_Z = "COALESCE(pz.value, (SELECT derivation_param(p_profile, 'freqz:default
 
 DERIVE_SQL = """
 DROP FUNCTION IF EXISTS derive_work_tags(INTEGER[]);
+DROP FUNCTION IF EXISTS derive_works(INTEGER[]);
+DROP FUNCTION IF EXISTS derive_profile(SMALLINT, INTEGER[]);
 DROP FUNCTION IF EXISTS derivation_param(TEXT);
 DROP FUNCTION IF EXISTS derivation_param(TEXT, TEXT);
 
@@ -350,15 +352,19 @@ BEGIN
         JOIN sample_scores ss
           ON ss.sample_id = p.sample_id AND ss.model_version_id = c.model_version_id
     ),
-    flat AS MATERIALIZED (
-        SELECT x.work_id, x.page, x.model_version_id, mt.category,
-               mt.name AS tag, u.score
+    units AS MATERIALIZED (
+        SELECT x.work_id, x.page, x.model_version_id, u.tag_id, u.score
         FROM seen x
         CROSS JOIN LATERAL unnest(x.tag_ids, x.scores) AS u(tag_id, score)
-        JOIN model_tags mt ON mt.id = u.tag_id
-        WHERE (x.model_version_id, mt.category) IN (
-            SELECT model_version_id, role FROM model_profile_roles
-            WHERE profile_id = p_profile)
+    ),
+    flat AS MATERIALIZED (
+        SELECT x.work_id, x.page, x.model_version_id, mt.category,
+               mt.name AS tag, x.score
+        FROM units x
+        JOIN model_tags mt ON mt.id = x.tag_id
+        JOIN model_profile_roles r
+          ON r.profile_id = p_profile AND r.model_version_id = x.model_version_id
+         AND r.role = mt.category
     ),
     contributors AS (
         SELECT c.work_id, r.role AS category, c.model_version_id
@@ -398,8 +404,9 @@ BEGIN
 END
 $fn$;
 
-CREATE OR REPLACE FUNCTION derive_profile(p_profile SMALLINT, p_ids INTEGER[])
-RETURNS VOID LANGUAGE plpgsql SET enable_nestloop = off AS $fn$
+CREATE OR REPLACE FUNCTION derive_profile(p_profile SMALLINT, p_ids INTEGER[],
+                                          p_tags BOOLEAN DEFAULT TRUE)
+RETURNS VOID LANGUAGE plpgsql AS $fn$
 DECLARE v_mine INTEGER[];
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM model_profiles
@@ -455,7 +462,9 @@ BEGIN
     WHERE w.id = ANY(p_ids)
     ON CONFLICT (profile_id, id) DO UPDATE SET run_id = EXCLUDED.run_id;
 
-    PERFORM derive_work_tags(p_profile, p_ids);
+    IF p_tags THEN
+        PERFORM derive_work_tags(p_profile, p_ids);
+    END IF;
 
     DELETE FROM derived.work_model_claims
     WHERE profile_id = p_profile AND work_id = ANY(p_ids);
@@ -688,7 +697,9 @@ BEGIN
 END
 $fn$;
 
-CREATE OR REPLACE FUNCTION derive_works(p_ids INTEGER[]) RETURNS VOID
+CREATE OR REPLACE FUNCTION derive_works(p_ids INTEGER[],
+                                        p_tags BOOLEAN DEFAULT TRUE)
+RETURNS VOID
 LANGUAGE plpgsql AS $fn$
 DECLARE p SMALLINT; ids INTEGER[];
 BEGIN
@@ -704,7 +715,7 @@ BEGIN
               WHERE id = ANY(p_ids)) x
         GROUP BY x.profile_id ORDER BY x.profile_id
     LOOP
-        PERFORM derive_profile(p, ids);
+        PERFORM derive_profile(p, ids, p_tags);
     END LOOP;
 END
 $fn$;

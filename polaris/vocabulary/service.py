@@ -235,7 +235,7 @@ class EntityManager:
                 work_id = await conn.fetchval(
                     "DELETE FROM work_claims WHERE id = $1 RETURNING work_id",
                     override_id)
-                await derive.derive_works(conn, [work_id])
+                await derive.derive_works(conn, [work_id], tags=False)
 
     async def resolve_name(self, name: str, kind: str | None = None) -> dict | None:
         """What a name means, per the curated mappings."""
@@ -268,5 +268,5 @@ async def record_claim(conn, work_id: int, field: str, concept_id: int, *,
             work_id, field, concept_id)
     claim_id = await terms.claim(conn, work_id, field, concept_id,
                                  negated=negated)
-    await derive.derive_works(conn, [work_id])
+    await derive.derive_works(conn, [work_id], tags=False)
     return claim_id

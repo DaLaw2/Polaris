@@ -489,7 +489,7 @@ async def drop_work_claim(work_id: int, claim_id: int):
                     "RETURNING TRUE", claim_id, work_id):
                 raise refuse(404, "claim_not_found",
                              "this work has no such claim", id=claim_id)
-            await derive.derive_works(conn, [work_id])
+            await derive.derive_works(conn, [work_id], tags=False)
             await conn.execute("SELECT derived.flush_effective_tags()")
             return await _work_claims(conn, work_id)
 
@@ -504,7 +504,7 @@ async def clear_work_field(work_id: int, field: str = Query(...)):
             await conn.execute(
                 "DELETE FROM work_claims WHERE work_id = $1 AND field = $2",
                 work_id, field)
-            await derive.derive_works(conn, [work_id])
+            await derive.derive_works(conn, [work_id], tags=False)
             await conn.execute("SELECT derived.flush_effective_tags()")
             return await _work_claims(conn, work_id)
 

@@ -31,13 +31,14 @@ async def materialize_vectors(conn, work_ids,
         """, ids, versions)).split()[-1])
 
 
-async def derive_works(conn, work_ids) -> None:
+async def derive_works(conn, work_ids, tags: bool = True) -> None:
     """Recompute these works under the profile of their collection, and drop
     what any other profile holds of them, inside the caller's transaction
-    when there is one."""
+    when there is one. `tags=False` keeps the model tags as they are: they
+    are worked out from the scores alone, so a claim never changes them."""
     ids = sorted({int(i) for i in work_ids if i is not None})
     if ids:
-        await conn.execute("SELECT derive_works($1::int[])", ids)
+        await conn.execute("SELECT derive_works($1::int[], $2)", ids, tags)
 
 
 async def refresh_derived(conn, profile: int | None = None, batch: int = 200,
