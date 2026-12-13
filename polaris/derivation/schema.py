@@ -98,6 +98,33 @@ CREATE TABLE IF NOT EXISTS derived.work_search (
 );
 CREATE INDEX IF NOT EXISTS idx_work_search_collection
     ON derived.work_search (collection, profile_id);
+
+CREATE TABLE IF NOT EXISTS derived.effective_tags (
+    work_id    INTEGER NOT NULL,
+    category   TEXT    NOT NULL,
+    tag        TEXT    NOT NULL,
+    confidence REAL    NOT NULL,
+    freq_ratio REAL    NOT NULL,
+    avg_score  REAL    NOT NULL,
+    PRIMARY KEY (work_id, category, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_effective_tags_tag
+    ON derived.effective_tags (tag, work_id) INCLUDE (category, confidence);
+
+CREATE UNLOGGED TABLE IF NOT EXISTS derived.effective_tags_queue (
+    xid     xid8    NOT NULL DEFAULT pg_current_xact_id(),
+    work_id INTEGER NOT NULL,
+    PRIMARY KEY (xid, work_id)
+);
+CREATE UNLOGGED TABLE IF NOT EXISTS derived.change_marks (
+    xid xid8 PRIMARY KEY DEFAULT pg_current_xact_id()
+);
+
+CREATE TABLE IF NOT EXISTS data_version (
+    id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
+    n  BIGINT  NOT NULL DEFAULT 0
+);
+INSERT INTO data_version DEFAULT VALUES ON CONFLICT DO NOTHING;
 """
 
 
@@ -155,37 +182,10 @@ FROM work_claims_ranked r
 WHERE r.multi;
 
 CREATE OR REPLACE VIEW effective_tags AS
-SELECT t.work_id, t.category, t.tag,
-       (t.freq_ratio * t.avg_score)::real AS confidence,
-       t.freq_ratio, t.avg_score, h.tag IS NULL AS visible
-FROM work_tags t
-LEFT JOIN hidden_tags h ON h.tag = t.tag
-WHERE t.category <> 'rating'
-  AND NOT EXISTS (
-      SELECT 1 FROM work_claims n
-      JOIN concepts c ON c.id = n.concept_id
-      WHERE n.work_id = t.work_id
-        AND n.field = CASE t.category WHEN 'general' THEN 'tag'
-                                      WHEN 'copyright' THEN 'series'
-                                      ELSE t.category END
-        AND n.negated
-        AND (lower(c.slug) = lower(t.tag)
-             OR EXISTS (SELECT 1 FROM term_map tm
-                        WHERE tm.concept_id = c.id AND NOT tm.search_only
-                          AND lower(tm.term) = lower(t.tag))))
-UNION ALL
-SELECT c.work_id,
-       CASE c.field WHEN 'tag' THEN 'general' ELSE c.field END,
-       co.slug, 1.0::real, 1.0::real, 1.0::real, h.tag IS NULL
-FROM work_claims c
-JOIN concepts co ON co.id = c.concept_id
-LEFT JOIN hidden_tags h ON h.tag = co.slug
-WHERE NOT c.negated AND c.field IN ('tag', 'character', 'artist')
-  AND NOT EXISTS (
-      SELECT 1 FROM work_tags t
-      WHERE t.work_id = c.work_id AND t.tag = co.slug
-        AND t.category = CASE c.field WHEN 'tag' THEN 'general'
-                                      ELSE c.field END);
+SELECT m.work_id, m.category, m.tag, m.confidence, m.freq_ratio, m.avg_score,
+       h.tag IS NULL AS visible
+FROM derived.effective_tags m
+LEFT JOIN hidden_tags h ON h.tag = m.tag;
 
 CREATE OR REPLACE VIEW work_identity AS
 SELECT w.id,
@@ -751,3 +751,243 @@ INSERT INTO derivation_tag_sets (set_name, tag) VALUES
     ('illustration_signal', 'sitting')
 ON CONFLICT (set_name, tag) DO NOTHING;
 """
+
+
+def _queue(table: str, fn: str, ops=("insert", "update", "delete")) -> str:
+    """Statement triggers that hand `table`'s transition tables to `fn`."""
+    name = table.split(".")[-1]
+    refs = {"insert": "NEW TABLE AS n", "delete": "OLD TABLE AS o",
+            "update": "OLD TABLE AS o NEW TABLE AS n"}
+    return "".join(
+        f"CREATE OR REPLACE TRIGGER {name}_effective_tags_{op} "
+        f"AFTER {op.upper()} ON {table} REFERENCING {refs[op]} "
+        f"FOR EACH STATEMENT EXECUTE FUNCTION {fn}();\n" for op in ops)
+
+
+def _mark(table: str, ops: str = "INSERT OR UPDATE OR DELETE") -> str:
+    """A statement trigger that only marks the transaction as changing
+    searchable data."""
+    return (f"CREATE OR REPLACE TRIGGER {table.split('.')[-1]}_change_mark "
+            f"AFTER {ops} ON {table} "
+            f"FOR EACH STATEMENT EXECUTE FUNCTION derived.mark_change();\n")
+
+
+COMPUTE_SQL = """
+CREATE OR REPLACE FUNCTION derived.compute_effective_tags(p_ids INTEGER[])
+RETURNS TABLE(work_id INTEGER, category TEXT, tag TEXT, confidence REAL,
+              freq_ratio REAL, avg_score REAL)
+LANGUAGE sql STABLE AS $fn$
+SELECT t.work_id, t.category, t.tag,
+       (t.freq_ratio * t.avg_score)::real AS confidence,
+       t.freq_ratio, t.avg_score
+FROM work_tags t
+WHERE t.work_id = ANY(p_ids)
+  AND t.category <> 'rating'
+  AND NOT EXISTS (
+      SELECT 1 FROM work_claims n
+      JOIN concepts c ON c.id = n.concept_id
+      WHERE n.work_id = t.work_id
+        AND n.field = CASE t.category WHEN 'general' THEN 'tag'
+                                      WHEN 'copyright' THEN 'series'
+                                      ELSE t.category END
+        AND n.negated
+        AND (lower(c.slug) = lower(t.tag)
+             OR EXISTS (SELECT 1 FROM term_map tm
+                        WHERE tm.concept_id = c.id AND NOT tm.search_only
+                          AND lower(tm.term) = lower(t.tag))))
+UNION ALL
+SELECT c.work_id,
+       CASE c.field WHEN 'tag' THEN 'general' ELSE c.field END,
+       co.slug, 1.0::real, 1.0::real, 1.0::real
+FROM work_claims c
+JOIN concepts co ON co.id = c.concept_id
+WHERE c.work_id = ANY(p_ids)
+  AND NOT c.negated AND c.field IN ('tag', 'character', 'artist')
+  AND NOT EXISTS (
+      SELECT 1 FROM work_tags t
+      WHERE t.work_id = c.work_id AND t.tag = co.slug
+        AND t.category = CASE c.field WHEN 'tag' THEN 'general'
+                                      ELSE c.field END)
+$fn$;
+"""
+
+
+REFRESH_SQL = """
+CREATE OR REPLACE FUNCTION derived.refresh_effective_tags(p_ids INTEGER[])
+RETURNS VOID LANGUAGE sql SET enable_nestloop = on AS $fn$
+    SELECT 1 FROM works WHERE id = ANY(p_ids) ORDER BY id FOR NO KEY UPDATE;
+    DELETE FROM derived.effective_tags_queue
+    WHERE xid = pg_current_xact_id() AND work_id = ANY(p_ids);
+    WITH fresh AS MATERIALIZED (
+        SELECT * FROM derived.compute_effective_tags(p_ids)
+    ), gone AS (
+        DELETE FROM derived.effective_tags e
+        WHERE e.work_id = ANY(p_ids)
+          AND NOT EXISTS (SELECT 1 FROM fresh f
+                          WHERE f.work_id = e.work_id
+                            AND f.category = e.category AND f.tag = e.tag)
+    )
+    INSERT INTO derived.effective_tags AS e
+        (work_id, category, tag, confidence, freq_ratio, avg_score)
+    SELECT work_id, category, tag, confidence, freq_ratio, avg_score FROM fresh
+    ON CONFLICT (work_id, category, tag) DO UPDATE
+    SET confidence = EXCLUDED.confidence, freq_ratio = EXCLUDED.freq_ratio,
+        avg_score = EXCLUDED.avg_score
+    WHERE (e.confidence, e.freq_ratio, e.avg_score)
+          IS DISTINCT FROM (EXCLUDED.confidence, EXCLUDED.freq_ratio,
+                            EXCLUDED.avg_score);
+$fn$;
+
+CREATE OR REPLACE FUNCTION derived.flush_effective_tags() RETURNS VOID
+LANGUAGE sql AS $fn$
+    SELECT derived.refresh_effective_tags(ARRAY(
+        SELECT work_id FROM derived.effective_tags_queue
+        WHERE xid = pg_current_xact_id() ORDER BY work_id));
+$fn$;
+
+CREATE OR REPLACE FUNCTION derived.queue_works(p_ids INTEGER[]) RETURNS VOID
+LANGUAGE sql AS $fn$
+    INSERT INTO derived.change_marks DEFAULT VALUES ON CONFLICT DO NOTHING;
+    INSERT INTO derived.effective_tags_queue (work_id)
+    SELECT DISTINCT w FROM unnest(p_ids) AS s(w) WHERE w IS NOT NULL
+    ON CONFLICT DO NOTHING;
+$fn$;
+
+CREATE OR REPLACE FUNCTION derived.mark_change() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    INSERT INTO derived.change_marks DEFAULT VALUES ON CONFLICT DO NOTHING;
+    RETURN NULL;
+END
+$fn$;
+
+CREATE OR REPLACE FUNCTION derived.queue_work_tags() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        PERFORM derived.queue_works(ARRAY(SELECT work_id FROM n));
+    ELSIF TG_OP = 'DELETE' THEN
+        PERFORM derived.queue_works(ARRAY(SELECT work_id FROM o));
+    ELSE
+        PERFORM derived.queue_works(ARRAY(
+            SELECT work_id FROM o UNION ALL SELECT work_id FROM n));
+    END IF;
+    RETURN NULL;
+END
+$fn$;
+
+CREATE OR REPLACE FUNCTION derived.queue_work_claims() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        PERFORM derived.queue_works(ARRAY(SELECT work_id FROM n));
+    ELSIF TG_OP = 'DELETE' THEN
+        PERFORM derived.queue_works(ARRAY(SELECT work_id FROM o));
+    ELSE
+        PERFORM derived.queue_works(ARRAY(
+            SELECT work_id FROM o UNION ALL SELECT work_id FROM n));
+    END IF;
+    RETURN NULL;
+END
+$fn$;
+
+CREATE OR REPLACE FUNCTION derived.queue_work_search() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        PERFORM derived.queue_works(ARRAY(SELECT id FROM n));
+    ELSIF TG_OP = 'DELETE' THEN
+        PERFORM derived.queue_works(ARRAY(SELECT id FROM o));
+    ELSE
+        PERFORM derived.queue_works(ARRAY(
+            SELECT n.id FROM n JOIN o ON o.profile_id = n.profile_id
+                                     AND o.id = n.id
+            WHERE o.collection IS DISTINCT FROM n.collection));
+    END IF;
+    RETURN NULL;
+END
+$fn$;
+
+CREATE OR REPLACE FUNCTION derived.queue_term_map() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        PERFORM derived.queue_works(ARRAY(
+            SELECT c.work_id FROM work_claims c
+            JOIN n ON n.concept_id = c.concept_id WHERE c.negated));
+    ELSIF TG_OP = 'DELETE' THEN
+        PERFORM derived.queue_works(ARRAY(
+            SELECT c.work_id FROM work_claims c
+            JOIN o ON o.concept_id = c.concept_id WHERE c.negated));
+    ELSE
+        PERFORM derived.queue_works(ARRAY(
+            SELECT c.work_id FROM work_claims c
+            JOIN o ON o.concept_id = c.concept_id WHERE c.negated
+            UNION ALL
+            SELECT c.work_id FROM work_claims c
+            JOIN n ON n.concept_id = c.concept_id WHERE c.negated));
+    END IF;
+    RETURN NULL;
+END
+$fn$;
+
+CREATE OR REPLACE FUNCTION derived.queue_concepts() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    PERFORM derived.queue_works(ARRAY(
+        SELECT c.work_id FROM work_claims c
+        JOIN o ON o.id = c.concept_id JOIN n ON n.id = o.id
+        WHERE o.slug IS DISTINCT FROM n.slug));
+    RETURN NULL;
+END
+$fn$;
+
+CREATE OR REPLACE FUNCTION derived.queue_collections() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        PERFORM derived.queue_works(ARRAY(
+            SELECT ws.id FROM derived.work_search ws
+            JOIN n ON n.name = ws.collection));
+    ELSIF TG_OP = 'DELETE' THEN
+        PERFORM derived.queue_works(ARRAY(
+            SELECT ws.id FROM derived.work_search ws
+            JOIN o ON o.name = ws.collection));
+    ELSE
+        PERFORM derived.queue_works(ARRAY(
+            SELECT ws.id FROM derived.work_search ws JOIN (
+                (SELECT name, profile_id FROM o
+                 EXCEPT SELECT name, profile_id FROM n)
+                UNION (SELECT name, profile_id FROM n
+                       EXCEPT SELECT name, profile_id FROM o)) c
+            ON c.name = ws.collection));
+    END IF;
+    RETURN NULL;
+END
+$fn$;
+
+CREATE OR REPLACE FUNCTION derived.change_marks_commit() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    PERFORM derived.flush_effective_tags();
+    DELETE FROM derived.change_marks WHERE xid = NEW.xid;
+    UPDATE data_version SET n = n + 1;
+    RETURN NULL;
+END
+$fn$;
+
+DROP TRIGGER IF EXISTS change_marks_commit ON derived.change_marks;
+CREATE CONSTRAINT TRIGGER change_marks_commit
+    AFTER INSERT ON derived.change_marks
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION derived.change_marks_commit();
+""" + "".join(_queue(t, f) for t, f in (
+    ("derived.work_tags", "derived.queue_work_tags"),
+    ("work_claims", "derived.queue_work_claims"),
+    ("derived.work_search", "derived.queue_work_search"),
+    ("term_map", "derived.queue_term_map"),
+    ("collections", "derived.queue_collections"))) + _queue(
+    "concepts", "derived.queue_concepts", ("update",)) + _mark(
+    "concepts", "INSERT OR DELETE") + "".join(
+    _mark(t) for t in ("hidden_tags", "tag_translations", "work_paths",
+                       "derived.work_vectors", "derived.work_model_claims"))

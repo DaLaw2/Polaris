@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import time
 
 import numpy as np
 
 from polaris.models import profiles
+from polaris.shared.db import data_version
 
 CHUNK = 1024
-TTL = 60.0
 
-_cache: dict[tuple[int, int, float], tuple[float, dict[int, list[tuple[int, float]]]]] = {}
+_cache: dict[tuple[int, int, float], tuple[int, dict[int, list[tuple[int, float]]]]] = {}
 
 
 def group(ids: list[int], vectors: np.ndarray,
@@ -52,15 +51,18 @@ def group(ids: list[int], vectors: np.ndarray,
 async def groups(conn, min_score: float, profile: int | None = None
                  ) -> dict[int, list[tuple[int, float]]]:
     """Near-duplicate groups among works on disk in the profile's
-    collections, by its work vectors; None is the default profile."""
+    collections, by its work vectors; None is the default profile.
+
+    Kept until the data version moves."""
     if profile is None:
         profile = await profiles.profile_for(conn)
     version = await profiles.embedding_version(conn, profile)
     if version is None:
         return {}
     key = (profile, version, min_score)
+    seen = await data_version(conn)
     hit = _cache.get(key)
-    if hit and time.monotonic() - hit[0] < TTL:
+    if hit and hit[0] == seen:
         return hit[1]
     rows = await conn.fetch(
         "SELECT v.work_id, v.vec::real[] AS vec FROM derived.work_vectors v "
@@ -74,5 +76,5 @@ async def groups(conn, min_score: float, profile: int | None = None
     ids = [r["work_id"] for r in rows]
     vectors = np.asarray([r["vec"] for r in rows], dtype=np.float32)
     found = await asyncio.to_thread(group, ids, vectors, min_score)
-    _cache[key] = (time.monotonic(), found)
+    _cache[key] = (seen, found)
     return found

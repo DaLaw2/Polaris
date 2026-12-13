@@ -4,7 +4,7 @@
 """
 import asyncio
 
-from _common import dsn
+from _common import dsn, mat_matches
 
 DSN = dsn()
 
@@ -110,6 +110,54 @@ async def upgrade_0003(conn) -> None:
           "the other profile's rows and the active flag")
 
 
+BEFORE_0004 = """
+DROP TABLE derived.effective_tags CASCADE;
+CREATE VIEW effective_tags AS
+SELECT c.*, h.tag IS NULL AS visible
+FROM derived.compute_effective_tags(ARRAY(SELECT id FROM works)) c
+LEFT JOIN hidden_tags h ON h.tag = c.tag;
+DELETE FROM schema_migrations WHERE version = '0004';
+"""
+
+
+async def upgrade_0004(conn) -> None:
+    """A database from before 0004 with tags is refused on boot; --apply
+    fills the table from the view it replaces. Rolled back."""
+    m4 = next(m for m in migrations.MIGRATIONS if m.version == "0004")
+    tr = conn.transaction()
+    await tr.start()
+    try:
+        pid = await conn.fetchval("SELECT min(id) FROM model_profiles WHERE maintained")
+        await conn.execute("INSERT INTO collections (name, root, profile_id) "
+                           "VALUES ('mig4-test', '/mig4-test', $1)", pid)
+        w = await conn.fetchval("INSERT INTO works (content_key) VALUES ('mig4-test:1') "
+                                "RETURNING id")
+        await conn.execute("INSERT INTO derived.work_search (profile_id, id, collection) "
+                           "VALUES ($1, $2, 'mig4-test')", pid, w)
+        await conn.execute("INSERT INTO derived.work_tags "
+                           "VALUES ($1, $2, 'general', 'mig4-tag', 1, 0.5)", pid, w)
+        await conn.execute(BEFORE_0004)
+        n = await conn.fetchval("SELECT count(*) FROM effective_tags")
+        assert n >= 1 and {m.version: c for m, c in (
+            await migrations.plan(conn)).blocked} == {"0004": n}
+        try:
+            await migrations.check(conn)
+            raise AssertionError("0004 with rows at stake was let through")
+        except migrations.Behind:
+            pass
+        await migrations.apply(conn, m4)
+        await schema.init_schema(conn)
+        await mat_matches(conn)
+        assert [tuple(r) for r in await conn.fetch(
+            "SELECT category, tag, confidence FROM derived.effective_tags "
+            "WHERE work_id = $1", w)] == [("general", "mig4-tag", 0.5)]
+        plan = await migrations.plan(conn)
+        assert not (plan.adopt or plan.free or plan.blocked or plan.drifted), plan
+    finally:
+        await tr.rollback()
+    print("  ok  0004 refuses the boot and fills the stored effective tags from the view")
+
+
 async def main() -> None:
     conn = await asyncpg.connect(DSN)
     try:
@@ -186,6 +234,7 @@ async def main() -> None:
         print("  ok  a boot leaves an edited number alone")
 
         await upgrade_0003(conn)
+        await upgrade_0004(conn)
     finally:
         await conn.close()
     print("all migration checks passed")

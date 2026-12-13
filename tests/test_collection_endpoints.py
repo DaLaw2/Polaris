@@ -4,7 +4,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from _common import dsn, refused, run_derives
+from _common import dsn, mat_matches, refused, run_derives
 
 DSN = dsn()
 
@@ -19,6 +19,7 @@ KEYS = ["collection-endpoint-test:1", "collection-endpoint-test:2",
 
 
 async def clean(conn) -> None:
+    await mat_matches(conn)
     await conn.execute("DELETE FROM works WHERE content_key = ANY($1::text[])", KEYS)
     await conn.execute("DELETE FROM collections WHERE name = ANY($1::text[])", [A, B, C])
     await conn.execute("DELETE FROM scan_jobs")
@@ -185,6 +186,8 @@ async def rebind(one: str) -> None:
         await conn.execute("INSERT INTO model_profile_members VALUES ($1, $2, 1)", new, vid)
     out = await catalog_api.edit_collection(A, catalog_api.CollectionEdit(profile=new))
     assert out["profile_id"] == (await named(A))["profile_id"] == new, out
+    async with state.store.acquire() as conn:
+        await mat_matches(conn)
     async with state.store.acquire() as conn:
         jobs = [dict(r) for r in await conn.fetch(
             "SELECT kind, collection, path, params, model_profile_id FROM scan_jobs "

@@ -12,6 +12,7 @@ from polaris.derivation import derive
 from polaris.jobs import worker
 from polaris.search import queries
 from polaris.search.engine import scope
+from polaris.shared.db import data_version
 from polaris.shared.errors import refuse
 from polaris.vocabulary import terms as terms_module
 from polaris.vocabulary.service import record_claim
@@ -474,6 +475,7 @@ async def add_work_claim(work_id: int, req: ClaimRequest):
                              "name a concept_id or a value")
             claim_id = await record_claim(conn, work_id, req.field, cid,
                                           negated=req.negated)
+            await conn.execute("SELECT derived.flush_effective_tags()")
             return {"claim_id": claim_id, **await _work_claims(conn, work_id)}
 
 
@@ -488,6 +490,7 @@ async def drop_work_claim(work_id: int, claim_id: int):
                 raise refuse(404, "claim_not_found",
                              "this work has no such claim", id=claim_id)
             await derive.derive_works(conn, [work_id])
+            await conn.execute("SELECT derived.flush_effective_tags()")
             return await _work_claims(conn, work_id)
 
 
@@ -502,6 +505,7 @@ async def clear_work_field(work_id: int, field: str = Query(...)):
                 "DELETE FROM work_claims WHERE work_id = $1 AND field = $2",
                 work_id, field)
             await derive.derive_works(conn, [work_id])
+            await conn.execute("SELECT derived.flush_effective_tags()")
             return await _work_claims(conn, work_id)
 
 
@@ -884,9 +888,16 @@ async def vocabulary(collection: str | None = Query(None),
     (a co-author); a tag that names a curated concept folds into the
     concept's slug with all its terms as aliases. Other tags go to
     `general`.
+
+    The answer is kept until the data version moves.
     """
     async with state.store.acquire() as conn:
         _, _, own = await scope(conn, None, profile)
+        seen = await data_version(conn)
+        key = (collection, tuple(own))
+        hit = _vocabulary_cache.get(key)
+        if hit and hit[0] == seen:
+            return hit[1]
         columns = await conn.fetch(_VOCAB_COLUMNS_SQL, collection, own)
         tags = await conn.fetch(_VOCAB_TAGS_SQL, collection, own)
 
@@ -916,8 +927,12 @@ async def vocabulary(collection: str | None = Query(None),
         else:
             row["works"] = max(row["works"], r["works"])
             row["zh"] = row["zh"] or r["zh"]
-    return sorted(out.values(), key=lambda x: (-x["works"], x["category"], x["value"]))
+    rows = sorted(out.values(), key=lambda x: (-x["works"], x["category"], x["value"]))
+    _vocabulary_cache[key] = (seen, rows)
+    return rows
 
+
+_vocabulary_cache: dict[tuple, tuple] = {}
 
 _VOCAB_COLUMNS_SQL = """
     WITH w AS MATERIALIZED (

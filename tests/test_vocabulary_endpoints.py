@@ -6,7 +6,7 @@ placing, overrides, hidden tags and translations; rows only.
 import asyncio
 import json
 
-from _common import dsn, member, observed, refused, run_derives
+from _common import dsn, mat_matches, member, observed, refused, run_derives
 
 DSN = dsn()
 
@@ -25,6 +25,7 @@ SLUG, TERM = "vt-term-artist", "VT Term Artist"
 
 
 async def clean(conn):
+    await mat_matches(conn)
     ids = [r["id"] for r in await conn.fetch(
         "SELECT id FROM works WHERE content_key LIKE 'vt-test:%' UNION "
         "SELECT t.work_id FROM work_tags t LEFT JOIN term_map tm "

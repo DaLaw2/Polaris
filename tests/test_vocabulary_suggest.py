@@ -5,7 +5,7 @@ its Chinese name, other spellings and work count; rows only.
 """
 import asyncio
 
-from _common import dsn, member, observed
+from _common import dsn, mat_matches, member, observed
 
 DSN = dsn()
 
@@ -32,6 +32,7 @@ COLUMNS = {"a": ("vs-artist", "vs-series", "vs-lang", "general", "full_color", "
 
 
 async def clean(conn):
+    await mat_matches(conn)
     await conn.execute("DELETE FROM works WHERE content_key LIKE 'vs-test:%'")
     await conn.execute("DELETE FROM scan_runs WHERE params @> $1::jsonb", '{"test": "vocabulary-suggest"}')
     vs = "(SELECT id FROM concepts WHERE slug LIKE 'vs-%')"
@@ -128,6 +129,13 @@ async def main():
         assert ("collection", COLL) in everywhere
         assert await api.vocabulary(collection="vs-nowhere", profile=None) == []
         print("  ok  rows run most works first; a collection scopes the counts")
+
+        assert await api.vocabulary(collection=COLL, profile=None) == rows
+        async with state.store.acquire() as conn:
+            await conn.execute("INSERT INTO hidden_tags (tag) VALUES ('vs-plain')")
+        again = await api.vocabulary(collection=COLL, profile=None)
+        assert not any(r["value"] == "vs-plain" for r in again)
+        print("  ok  a repeat call is served again; a write shows on the next call")
     finally:
         async with state.store.acquire() as conn:
             await clean(conn)

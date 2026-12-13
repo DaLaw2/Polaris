@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import asyncpg
 
 from polaris.catalog import schema as catalog
@@ -25,9 +27,9 @@ async def behind(conn) -> bool:
     if not await conn.fetchval(
             "SELECT to_regclass('public.scan_runs') IS NOT NULL"):
         return False
-    return not await conn.fetchval(
-        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)",
-        MIGRATIONS[-1].version)
+    return await conn.fetchval(
+        "SELECT count(*) FROM schema_migrations WHERE version = ANY($1::text[])",
+        [m.version for m in MIGRATIONS]) < len(MIGRATIONS)
 
 
 async def init_layers(conn) -> None:
@@ -51,6 +53,23 @@ async def init_layers(conn) -> None:
             await conn.execute(derivation.DROP_VIEWS_SQL)
             await conn.execute(derivation.VIEWS_SQL)
         await conn.execute(derivation.DERIVE_SQL)
+        await _install_refresh(conn)
+
+
+_REFRESH_SQL = derivation.COMPUTE_SQL + derivation.REFRESH_SQL
+_REFRESH_SUM = hashlib.sha1(_REFRESH_SQL.encode("utf-8")).hexdigest()
+
+
+async def _install_refresh(conn) -> None:
+    """Lay the effective-tags triggers unless the ones in place were laid
+    from this same text, so a boot takes no locks on the tables they watch."""
+    if await conn.fetchval(
+            "SELECT obj_description(to_regprocedure("
+            "'derived.change_marks_commit()'), 'pg_proc')") == _REFRESH_SUM:
+        return
+    await conn.execute(_REFRESH_SQL)
+    await conn.execute(
+        f"COMMENT ON FUNCTION derived.change_marks_commit() IS '{_REFRESH_SUM}'")
 
 
 async def init_schema(conn) -> None:

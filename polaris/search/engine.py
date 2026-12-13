@@ -6,14 +6,16 @@ Supports three query modes:
 3. Hybrid: filter by tags, rank by similarity
 """
 
+import asyncio
 import math
 import re
+from collections import Counter
 from typing import Protocol
 
 import numpy as np
 
 from polaris.models import profiles
-from polaris.shared.db import Store
+from polaris.shared.db import Store, data_version
 
 from .domain import SearchResult
 from .queries import row_to_work, tags_by_work
@@ -102,6 +104,8 @@ class SearchEngine:
     def __init__(self, store: Store, vocabulary: TagVocabulary | None = None):
         self.store = store
         self.vocabulary = vocabulary
+        self._facet_version = None
+        self._facet_cache: dict[tuple, dict] = {}
 
     def _expand(self, tag: str) -> list[str]:
         """Query tag plus its declared synonyms (just the tag if none)."""
@@ -181,28 +185,57 @@ class SearchEngine:
             )
         """
 
-    async def _relevance(
-        self, conn, tags: list[str], bind, collection: list[str]
-    ) -> tuple[str, str]:
+    async def _weights(self, tags: list[str], collection: list[str]) -> list[float]:
+        """Each query tag's share of the score: `idf(tag)`, normalised.
+
+        IDF stops a tag like `blush` — present in nearly every work —
+        from counting as much as a rare one. Read on a connection of its
+        own, so it can run while the filter does.
+        """
+        if not tags:
+            return []
+        async with self.store.acquire() as conn:
+            n_works = await conn.fetchval(
+                "SELECT COUNT(*) FROM work_search "
+                "WHERE collection = ANY($1::text[])",
+                collection
+            ) or 1
+            rows = await conn.fetch(
+                """SELECT et.tag, COUNT(DISTINCT et.work_id) AS df
+                   FROM effective_tags et
+                   JOIN work_search w ON w.id = et.work_id
+                   WHERE et.tag = ANY($1::text[])
+                     AND w.collection = ANY($2::text[])
+                   GROUP BY et.tag""",
+                tags, collection,
+            )
+        df = {r["tag"]: r["df"] for r in rows}
+        weights = [math.log(1 + n_works / (1 + df.get(t, 0))) for t in tags]
+        total_w = sum(weights) or 1.0
+        return [w / total_w for w in weights]
+
+    @staticmethod
+    def _relevance(tags: list[str], weights: list[float], bind,
+                   ids: str = "") -> tuple[str, str]:
         """Build the relevance CTE and ORDER BY for a tag query.
 
-        Score is the sum over matched tags of `idf(tag) × confidence`.
-        IDF stops a tag like `blush` — present in nearly every work —
-        from counting as much as a rare one; confidence then separates a
-        work that scored 0.95 on a tag from one that scored 0.41, which
-        is the only signal left in AND mode where every result matches
-        every tag.
+        Score is the sum over matched tags of `weight × confidence`;
+        confidence separates a work that scored 0.95 on a tag from one
+        that scored 0.41, which is the only signal left in AND mode where
+        every result matches every tag.
 
         Computing this in SQL is the point: the score has to exist before
         ORDER BY and LIMIT run, or the page returns the newest matches
         rather than the best ones.
 
         Args:
-            conn: Open connection (document frequencies are read fresh).
             tags: Query tags to weight by.
+            weights: From `_weights`, one per tag.
             bind: Callable that appends a parameter and returns its
                 placeholder, so numbering stays consistent with the
                 caller's WHERE clause.
+            ids: Placeholder of an int[] of the result ids; scores only
+                those works when given.
 
         Returns:
             (cte_fragment, order_by). Both empty when there are no tags —
@@ -211,34 +244,20 @@ class SearchEngine:
         if not tags:
             return "", ""
 
-        n_works = await conn.fetchval(
-            "SELECT COUNT(*) FROM work_search "
-            "WHERE collection = ANY($1::text[])",
-            collection
-        ) or 1
-        rows = await conn.fetch(
-            """SELECT et.tag, COUNT(DISTINCT et.work_id) AS df
-               FROM effective_tags et
-               JOIN work_search w ON w.id = et.work_id
-               WHERE et.tag = ANY($1::text[])
-                 AND w.collection = ANY($2::text[])
-               GROUP BY et.tag""",
-            tags, collection,
-        )
-        df = {r["tag"]: r["df"] for r in rows}
-
-        weights = [math.log(1 + n_works / (1 + df.get(t, 0))) for t in tags]
-
-        total_w = sum(weights) or 1.0
-
-        tag_ph = bind(tags)
-        weight_ph = bind([w / total_w for w in weights])
+        summed: dict[str, float] = {}
+        for t, w in zip(tags, weights):
+            summed[t] = summed.get(t, 0.0) + w
+        tag_ph = bind(list(summed))
+        weight_ph = bind(list(summed.values()))
+        only = f"AND et.work_id = ANY({ids}::int[])" if ids else ""
         cte = f"""
             relevance AS (
-                SELECT et.work_id, SUM(qw.weight * et.confidence) AS score
+                SELECT et.work_id,
+                       SUM(et.confidence * ({weight_ph}::float8[])
+                           [array_position({tag_ph}::text[], et.tag)]) AS score
                 FROM effective_tags et
-                JOIN unnest({tag_ph}::text[], {weight_ph}::float8[])
-                     AS qw(tag, weight) ON qw.tag = et.tag
+                WHERE et.tag = ANY({tag_ph}::text[])
+                {only}
                 GROUP BY et.work_id
             )
         """
@@ -268,10 +287,14 @@ class SearchEngine:
             List of SearchResult sorted by number of matched tags.
         """
         filters, content_tags = self._parse_query_terms(tags)
+        expanded = [self._expand(t) for t in content_tags]
+        rank_tags = [t for group in expanded for t in group]
 
         async with self.store.acquire() as conn:
             _, collection, _ = await scope(conn, collection, profile)
+        weights = await self._weights(rank_tags, collection)
 
+        async with self.store.acquire() as conn:
             conditions = ["TRUE"]
             params: list = []
 
@@ -286,7 +309,6 @@ class SearchEngine:
                 conditions.append(
                     self._filter_condition(field_name, value, _bind))
 
-            expanded = [self._expand(t) for t in content_tags]
             if content_tags and mode == "AND":
                 for group in expanded:
                     conditions.append(f"""
@@ -307,9 +329,7 @@ class SearchEngine:
                 """)
 
             where = " AND ".join(conditions)
-            rank_tags = [t for group in expanded for t in group]
-            rel_cte, rel_order = await self._relevance(
-                conn, rank_tags, _bind, collection)
+            rel_cte, rel_order = self._relevance(rank_tags, weights, _bind)
             claim_cte = self._claim_layer(filters, _bind)
             rel_select = "r.score" if rel_cte else "NULL::float8"
             rel_join = "LEFT JOIN relevance r ON r.work_id = w.id" if rel_cte else ""
@@ -434,6 +454,9 @@ class SearchEngine:
                 near-duplicate groups.
             profile: Whose collections to search; None for the default.
 
+        Facets are kept per result set until the data version moves, so
+        paging or repeating a search skips counting them again.
+
         Returns:
             {"results": [SearchResult], "total": int, "facets": {...}}
         """
@@ -507,115 +530,147 @@ class SearchEngine:
         for values in category_tags.values():
             rank_tags.extend(t for v in values for t in self._expand(v))
 
-        async with self.store.acquire() as conn:
-            conditions += await self._text_conditions(conn, text, _bind)
+        pending = asyncio.create_task(self._weights(rank_tags, collection))
+        try:
+            async with self.store.acquire() as conn:
+                conditions += await self._text_conditions(conn, text, _bind)
+                where = " AND ".join(conditions)
 
-            where = " AND ".join(conditions)
-
-            where_params = list(params)
-            total = await conn.fetchval(
-                f"SELECT COUNT(*) FROM works_effective w WHERE {where}",
-                *where_params,
-            )
-
-            rel_cte, rel_order = await self._relevance(
-                conn, rank_tags, _bind, collection)
-            rel_select = "r.score" if rel_cte else "NULL::float8"
-            rel_join = "LEFT JOIN relevance r ON r.work_id = w.id" if rel_cte else ""
-            order = {
-                "relevance": rel_order or "w.analyzed_at DESC",
-                "newest": "w.analyzed_at DESC",
-                "oldest": "w.analyzed_at ASC",
-                "title": "COALESCE(w.title, w.folder_name) ASC",
-                "pages": "w.total_images DESC",
-            }.get(sort, "w.analyzed_at DESC") + self.PAGING_TIEBREAK
-
-            page_params = params + [limit, offset]
-            rows = await conn.fetch(f"""
-                {self._with(rel_cte)}
-                SELECT w.*, {rel_select} AS relevance,
-                       (SELECT array_agg(et.tag) FROM effective_tags et
-                        WHERE et.work_id = w.id) AS all_tags
-                FROM works_effective w
-                {rel_join}
-                WHERE {where}
-                ORDER BY {order}
-                LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}
-            """, *page_params)
-
-            by_work = await tags_by_work(conn, (r["id"] for r in rows))
-            results = []
-            for row in rows:
-                work = row_to_work(row, by_work[row["id"]])
-                present = set(row["all_tags"] or [])
-                matched = [t for t in rank_tags if t in present]
-                results.append(SearchResult(
-                    work=work,
-                    score=float(row["relevance"] or 0.0),
-                    matched_tags=matched,
-                ))
-
-            facets = {}
-            if with_facets:
-                facets = await self._facets(conn, where, where_params)
-                scope_params = list(where_params)
+                seen = await data_version(conn)
+                scope_params = list(params)
                 scope_params[collection_slot] = own
-                facets["collection"] = [
-                    {"value": r["value"], "count": r["count"]}
-                    for r in await conn.fetch(
-                        f"SELECT w.collection AS value, COUNT(*) AS count "
-                        f"FROM works_effective w WHERE {where} "
-                        f"GROUP BY w.collection "
-                        f"ORDER BY count DESC, value ASC", *scope_params)]
+                found = await conn.fetch(
+                    f"SELECT w.id, w.collection FROM works_effective w WHERE {where}",
+                    *scope_params)
+        except BaseException:
+            pending.cancel()
+            raise
+        weights = await pending
+        wanted = set(collection)
+        ids = [r["id"] for r in found if r["collection"] in wanted]
 
-        return {"results": results, "total": total or 0, "facets": facets}
+        async def page() -> list[SearchResult]:
+            page_params: list = [ids]
+
+            def _page_bind(value) -> str:
+                page_params.append(value)
+                return f"${len(page_params)}"
+
+            async with self.store.acquire() as conn:
+                rel_cte, rel_order = self._relevance(
+                    rank_tags, weights, _page_bind, "$1")
+                rel_select = "r.score" if rel_cte else "NULL::float8"
+                rel_join = "LEFT JOIN relevance r ON r.work_id = w.id" if rel_cte else ""
+                order = {
+                    "relevance": rel_order or "w.analyzed_at DESC",
+                    "newest": "w.analyzed_at DESC",
+                    "oldest": "w.analyzed_at ASC",
+                    "title": "COALESCE(w.title, w.folder_name) ASC",
+                    "pages": "w.total_images DESC",
+                }.get(sort, "w.analyzed_at DESC") + self.PAGING_TIEBREAK
+
+                rows = await conn.fetch(f"""
+                    {self._with(rel_cte)}
+                    SELECT w.*, {rel_select} AS relevance,
+                           (SELECT array_agg(et.tag) FROM effective_tags et
+                            WHERE et.work_id = w.id) AS all_tags
+                    FROM works_effective w
+                    {rel_join}
+                    WHERE w.id = ANY($1::int[])
+                    ORDER BY {order}
+                    LIMIT {_page_bind(limit)} OFFSET {_page_bind(offset)}
+                """, *page_params)
+                by_work = await tags_by_work(conn, (r["id"] for r in rows))
+
+            return [SearchResult(
+                work=row_to_work(row, by_work[row["id"]]),
+                score=float(row["relevance"] or 0.0),
+                matched_tags=[t for t in rank_tags
+                              if t in set(row["all_tags"] or [])],
+            ) for row in rows]
+
+        async def facet_counts() -> dict:
+            if not with_facets:
+                return {}
+            if seen != self._facet_version:
+                self._facet_version, self._facet_cache = seen, {}
+            key = (tuple(collection), tuple(sorted(r["id"] for r in found)))
+            if (hit := self._facet_cache.get(key)) is not None:
+                return hit
+            facets = await self._facets("w.id = ANY($1::int[])", [ids])
+            counts = Counter(r["collection"] for r in found)
+            facets["collection"] = [
+                {"value": v, "count": n}
+                for v, n in sorted(counts.items(), key=lambda x: (-x[1], x[0]))]
+            if seen == self._facet_version:
+                if len(self._facet_cache) >= self.FACET_CACHE:
+                    self._facet_cache.pop(next(iter(self._facet_cache)))
+                self._facet_cache[key] = facets
+            return facets
+
+        results, facets = await asyncio.gather(page(), facet_counts())
+        return {"results": results, "total": len(ids), "facets": facets}
 
     COLUMN_FACETS = ("artist", "series", "language",
                      "rating", "color_mode", "work_type")
     TAG_FACETS = ("character", "copyright", "general")
     MODEL_TAG_FACETS = ("character", "copyright")
     FACET_VALUES = 40
+    FACET_CACHE = 16
 
-    async def _facets(self, conn, where: str, params: list) -> dict:
-        """Value counts per dimension across the current result set."""
+    async def _facets(self, where: str, params: list) -> dict:
+        """Value counts per dimension across the current result set.
+
+        The three counts run at once, each on its own connection.
+        """
         arms = ",\n".join(
             f"{f} AS (SELECT '{f}'::text AS field, m.{f} AS value,"
             f" COUNT(*) AS count FROM m"
             f" WHERE m.{f} IS NOT NULL AND m.{f} <> '' GROUP BY m.{f}"
             f" ORDER BY count DESC, value ASC LIMIT {self.FACET_VALUES})"
             for f in self.COLUMN_FACETS)
-        rows = await conn.fetch(
-            f"WITH m AS MATERIALIZED ("
-            f"  SELECT {', '.join('w.' + f for f in self.COLUMN_FACETS)}"
-            f"  FROM works_effective w WHERE {where}),\n{arms}\n"
-            + "\nUNION ALL ".join(f"SELECT * FROM {f}" for f in self.COLUMN_FACETS),
-            *params)
-        facets: dict[str, list[dict]] = {f: [] for f in self.COLUMN_FACETS}
-        for r in rows:
-            facets[r["field"]].append({"value": r["value"], "count": r["count"]})
-
         cat = f"${len(params) + 1}"
-        rows = await conn.fetch(
-            f"""
-            WITH ids AS MATERIALIZED (
-                SELECT w.id FROM works_effective w WHERE {where})
-            SELECT category, value, count FROM (
-                SELECT et.category, et.tag AS value, COUNT(*) AS count,
-                       ROW_NUMBER() OVER (PARTITION BY et.category
-                           ORDER BY COUNT(*) DESC, et.tag ASC) AS rn
-                FROM effective_tags et JOIN ids ON ids.id = et.work_id
-                WHERE et.category = ANY({cat}::text[]) AND et.visible
-                GROUP BY et.category, et.tag) x
-            WHERE rn <= {self.FACET_VALUES}
-            """,
-            *params, list(self.MODEL_TAG_FACETS))
+
+        async def fetch(sql: str, *args):
+            async with self.store.acquire() as conn:
+                return await conn.fetch(sql, *args)
+
+        async def general():
+            async with self.store.acquire() as conn:
+                return await self._general_facet(conn, where, params)
+
+        columns, tags, general_rows = await asyncio.gather(
+            fetch(
+                f"WITH m AS MATERIALIZED ("
+                f"  SELECT {', '.join('w.' + f for f in self.COLUMN_FACETS)}"
+                f"  FROM works_effective w WHERE {where}),\n{arms}\n"
+                + "\nUNION ALL ".join(f"SELECT * FROM {f}" for f in self.COLUMN_FACETS),
+                *params),
+            fetch(
+                f"""
+                WITH ids AS MATERIALIZED (
+                    SELECT w.id FROM works_effective w WHERE {where})
+                SELECT category, value, count FROM (
+                    SELECT et.category, et.tag AS value, COUNT(*) AS count,
+                           ROW_NUMBER() OVER (PARTITION BY et.category
+                               ORDER BY COUNT(*) DESC, et.tag ASC) AS rn
+                    FROM effective_tags et JOIN ids ON ids.id = et.work_id
+                    WHERE et.category = ANY({cat}::text[]) AND et.visible
+                    GROUP BY et.category, et.tag) x
+                WHERE rn <= {self.FACET_VALUES}
+                """,
+                *params, list(self.MODEL_TAG_FACETS)),
+            general())
+
+        facets: dict[str, list[dict]] = {f: [] for f in self.COLUMN_FACETS}
+        for r in columns:
+            facets[r["field"]].append({"value": r["value"], "count": r["count"]})
         for f in self.TAG_FACETS:
             facets[f] = []
-        for r in rows:
+        for r in tags:
             facets[r["category"]].append(
                 {"value": r["value"], "count": r["count"]})
-
-        facets["general"] = await self._general_facet(conn, where, params)
+        facets["general"] = general_rows
         return facets
 
     async def _general_facet(self, conn, where: str, params: list) -> list[dict]:
@@ -709,10 +764,10 @@ class SearchEngine:
             else:
                 return {"results": [], "total": 0}
 
-            dim = len(emb)
-            dim_cond = f"vector_dims(v.vec) = {dim}"
+            if await self._dims(conn, version) != len(emb):
+                return {"results": [], "total": 0}
 
-            params: list = [emb, collection, copies, version]
+            params: list = [collection, copies, version]
 
             def _bind(value) -> str:
                 params.append(value)
@@ -721,28 +776,26 @@ class SearchEngine:
             extra = await self._sim_filter_where(conn, text, enums, _bind)
             extra_sql = (" AND " + " AND ".join(extra)) if extra else ""
 
-            where = (f"{dim_cond}"
-                     f" AND w.collection = ANY($2::text[])"
-                     f" AND (NOT $3 OR {HAS_COPIES}){extra_sql}")
+            where = (f"w.collection = ANY($1::text[])"
+                     f" AND (NOT $2 OR {HAS_COPIES}){extra_sql}")
 
             total = await conn.fetchval(f"""
                 SELECT COUNT(*) FROM works_effective w
                 JOIN derived.work_vectors v ON v.work_id = w.id
-                    AND v.model_version_id = $4
-                WHERE $1::vector IS NOT NULL AND {where}
+                    AND v.model_version_id = $3
+                WHERE {where}
             """, *params)
 
-            lp = len(params) + 1
-            op = len(params) + 2
+            emb_ph = _bind(emb)
             rows = await conn.fetch(f"""
-                SELECT w.*, (v.vec <=> $1::vector) AS distance
+                SELECT w.*, (v.vec <=> {emb_ph}::vector) AS distance
                 FROM works_effective w
                 JOIN derived.work_vectors v ON v.work_id = w.id
-                    AND v.model_version_id = $4
+                    AND v.model_version_id = $3
                 WHERE {where}
-                ORDER BY v.vec <=> $1::vector
-                LIMIT ${lp} OFFSET ${op}
-            """, *params, limit, offset)
+                ORDER BY v.vec <=> {emb_ph}::vector
+                LIMIT {_bind(limit)} OFFSET {_bind(offset)}
+            """, *params)
 
             by_work = await tags_by_work(conn, (r["id"] for r in rows))
             results = []
@@ -752,6 +805,13 @@ class SearchEngine:
                 results.append(SearchResult(work=work, score=similarity))
 
             return {"results": results, "total": total or 0}
+
+    @staticmethod
+    async def _dims(conn, version: int) -> int | None:
+        """The dimension every vector of this model version has."""
+        return await conn.fetchval(
+            "SELECT vector_dims(vec) FROM derived.work_vectors "
+            "WHERE model_version_id = $1 LIMIT 1", version)
 
     @staticmethod
     async def _reference(conn, path: str, version: int, profile: int):
@@ -836,14 +896,14 @@ class SearchEngine:
             where = " AND ".join(conditions)
 
             if emb is not None:
-                dim = len(emb)
+                if await self._dims(conn, version) != len(emb):
+                    return {"results": [], "total": 0}
                 ver_ph = _bind(version)
-                dim_cond = f"vector_dims(v.vec) = {dim}"
                 total = await conn.fetchval(f"""
                     SELECT COUNT(*) FROM works_effective w
                     JOIN derived.work_vectors v ON v.work_id = w.id
                         AND v.model_version_id = {ver_ph}
-                    WHERE {where} AND {dim_cond}
+                    WHERE {where}
                 """, *params)
                 emb_ph = _bind(emb)
                 page_params = list(params) + [limit, offset]
@@ -854,7 +914,7 @@ class SearchEngine:
                     FROM works_effective w
                     JOIN derived.work_vectors v ON v.work_id = w.id
                         AND v.model_version_id = {ver_ph}
-                    WHERE {where} AND {dim_cond}
+                    WHERE {where}
                     ORDER BY v.vec <=> {emb_ph}::vector
                     LIMIT ${lp} OFFSET ${op}
                 """, *page_params)

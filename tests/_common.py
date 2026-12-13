@@ -115,3 +115,15 @@ async def run_derives(who: str = "test") -> list[int]:
             assert await worker.run_job(conn, job, worker.derive_body) == "done"
             ran.append(job["model_profile_id"])
     return ran
+
+
+async def mat_matches(conn) -> None:
+    """effective_tags as stored is effective_tags worked out now."""
+    cols = "work_id, category, tag, confidence, freq_ratio, avg_score"
+    live = "derived.compute_effective_tags(ARRAY(SELECT id FROM works))"
+    diff = await conn.fetch(
+        f"(SELECT 'live' AS side, {cols} FROM {live} "
+        f"EXCEPT ALL SELECT 'live', {cols} FROM derived.effective_tags) UNION ALL "
+        f"(SELECT 'stored', {cols} FROM derived.effective_tags "
+        f"EXCEPT ALL SELECT 'stored', {cols} FROM {live})")
+    assert not diff, [dict(r) for r in diff]

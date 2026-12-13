@@ -6,7 +6,7 @@ import asyncio
 import json
 import math
 
-from _common import dsn, member, observed
+from _common import dsn, mat_matches, member, observed
 
 DSN = dsn()
 
@@ -34,6 +34,7 @@ def seen(key, scores=None, **kw):
 
 
 async def clean(conn):
+    await mat_matches(conn)
     ids = [r["id"] for r in await conn.fetch(
         "SELECT id FROM works WHERE content_key LIKE 'derive-test%:%'")]
     await conn.execute("DELETE FROM work_claims WHERE work_id = ANY($1::int[])", ids)

@@ -7,7 +7,7 @@ import asyncio
 import inspect
 import re
 
-from _common import dsn, member, observed
+from _common import dsn, mat_matches, member, observed
 
 DSN = dsn()
 
@@ -56,6 +56,7 @@ def keys(results):
 
 
 async def clean(conn):
+    await mat_matches(conn)
     await conn.execute("DELETE FROM work_claims WHERE work_id IN "
                        "(SELECT id FROM works WHERE content_key LIKE 'nst-%')")
     await conn.execute("DELETE FROM works WHERE content_key LIKE 'nst-%'")

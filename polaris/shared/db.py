@@ -9,6 +9,12 @@ from .migrations import check
 from .schema import init_schema
 
 
+async def data_version(conn) -> int:
+    """A number that moves whenever a commit changes searchable data. Read
+    it before the data a cache keeps under it."""
+    return await conn.fetchval("SELECT n FROM data_version")
+
+
 class Store:
     """Async PostgreSQL storage layer for work analyses."""
 
@@ -33,7 +39,8 @@ class Store:
 
         self._pool = await asyncpg.create_pool(
             self.dsn, min_size=1, max_size=10, init=register_vector,
-            server_settings={"jit": "off"})
+            server_settings={"jit": "off",
+                             "plan_cache_mode": "force_custom_plan"})
 
         async with self.acquire() as conn:
             await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")

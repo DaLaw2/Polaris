@@ -5,7 +5,7 @@
 import asyncio
 import json
 
-from _common import dsn, member, observed, refused
+from _common import dsn, mat_matches, member, observed, refused
 
 DSN = dsn()
 
@@ -29,6 +29,7 @@ A_PATH = f"/{COLL}/wt-a"
 
 
 async def clean(conn):
+    await mat_matches(conn)
     ids = [r["id"] for r in await conn.fetch("SELECT id FROM works WHERE content_key LIKE 'wt-%'")]
     await conn.execute("DELETE FROM work_claims WHERE work_id = ANY($1::int[])", ids)
     await conn.execute("DELETE FROM works WHERE id = ANY($1::int[])", ids)

@@ -5,7 +5,7 @@
 import asyncio
 import inspect
 
-from _common import dsn, observed
+from _common import dsn, mat_matches, observed
 
 DSN = dsn()
 
@@ -33,6 +33,7 @@ def call(fn, **kw):
 
 
 async def clean(conn):
+    await mat_matches(conn)
     await conn.execute("DELETE FROM works WHERE content_key LIKE 'sp-%'")
     await conn.execute("DELETE FROM scan_runs WHERE params @> $1::jsonb",
                        '{"test": "search-profiles"}')
@@ -141,9 +142,14 @@ async def main():
                       for k, v in (await near.groups(conn, 0.99, p2)).items()}
             assert theirs == {ids["x"]: [ids["z"]]}, theirs
             assert {k[0] for k in near._cache} == {p1, p2}
+            first = await near.groups(conn, 0.99)
+            assert await near.groups(conn, 0.99) is first
+            await conn.execute("UPDATE collections SET ordinal = ordinal WHERE name = $1", C1)
+            again = await near.groups(conn, 0.99)
+            assert again is not first and again == first
         out = await call(api.search_faceted, copies=True, near=0.99, profile=p2)
         assert names(out["results"]) == ["x"], out
-        print("  ok  near-duplicate groups and their cache are per profile")
+        print("  ok  near-duplicate groups and their cache are per profile; a write recounts them")
         print("all search profile checks passed")
     finally:
         async with state.store.acquire() as conn:

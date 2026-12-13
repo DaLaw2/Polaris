@@ -63,13 +63,13 @@ CREATE TABLE IF NOT EXISTS tag_translations (
 FUNCTIONS_SQL = """
 CREATE OR REPLACE FUNCTION concept_display_zh(p_id INTEGER) RETURNS TEXT
 LANGUAGE sql STABLE AS $fn$
-    SELECT COALESCE(c.display_zh, (
-        SELECT tt.display_zh FROM tag_translations tt
-        WHERE tt.tag = c.slug
-           OR tt.tag IN (SELECT t.term FROM term_map t
-                         WHERE t.concept_id = c.id AND NOT t.search_only)
-        ORDER BY (tt.tag = c.slug) DESC, tt.tag
-        LIMIT 1))
+    SELECT COALESCE(
+        c.display_zh,
+        (SELECT tt.display_zh FROM tag_translations tt WHERE tt.tag = c.slug),
+        (SELECT tt.display_zh FROM term_map t
+         JOIN tag_translations tt ON tt.tag = t.term
+         WHERE t.concept_id = c.id AND NOT t.search_only
+         ORDER BY tt.tag LIMIT 1))
     FROM concepts c WHERE c.id = p_id
 $fn$;
 """
