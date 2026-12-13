@@ -37,7 +37,11 @@ wslc exec polaris-pg pg_isready -q -U postgres -d polaris >nul 2>&1 && goto pg_r
 echo [..] starting the database
 wslc start polaris-pg >nul 2>&1 || (
     set "PGPW=polaris"
-    for /f "usebackq tokens=1,* delims==" %%a in (".env") do if "%%a"=="POSTGRES_PASSWORD" set "PGPW=%%b"
+    set "BACKUP_DIR=%CD%\data\backups"
+    for /f "usebackq tokens=1,* delims==" %%a in (".env") do (
+        if "%%a"=="POSTGRES_PASSWORD" set "PGPW=%%b"
+        if "%%a"=="POLARIS_BACKUP_DIR" set "BACKUP_DIR=%%b"
+    )
     call :create_pg || (echo [!!] wslc could not create the database container & goto fail)
 )
 set /a tries=0
@@ -89,15 +93,17 @@ start "" http://localhost:5173/
 exit /b 0
 
 :create_pg
+if not exist "%BACKUP_DIR%\wal" mkdir "%BACKUP_DIR%\wal"
 wslc run -d --name polaris-pg --shm-size 1g --stop-signal SIGINT --stop-timeout 60 -p 5432:5432 ^
-    -v polaris_pgdata:/var/lib/postgresql/data ^
+    -v polaris_pgdata:/var/lib/postgresql/data -v "%BACKUP_DIR%:/backup" ^
     -e "POSTGRES_PASSWORD=%PGPW%" -e POSTGRES_DB=polaris ^
     --health-cmd "pg_isready -U postgres -d polaris" --health-interval 5s --health-timeout 5s --health-retries 10 ^
     pgvector/pgvector@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f ^
     postgres -c shared_buffers=2GB -c effective_cache_size=5GB -c work_mem=32MB -c maintenance_work_mem=1GB ^
     -c max_wal_size=8GB -c min_wal_size=1GB -c checkpoint_timeout=15min -c checkpoint_completion_target=0.9 ^
     -c wal_compression=lz4 -c default_toast_compression=lz4 -c random_page_cost=4 -c jit=off ^
-    -c track_io_timing=on -c log_min_duration_statement=500ms >nul
+    -c track_io_timing=on -c log_min_duration_statement=500ms ^
+    -c archive_mode=on -c archive_timeout=5min -c "archive_command=test ! -f /backup/wal/%%f.zst && zstd -q %%p -o /backup/wal/%%f.zst" >nul
 exit /b %errorlevel%
 
 :fail

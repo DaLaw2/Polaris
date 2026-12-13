@@ -186,6 +186,7 @@ Copy `.env.example` to `.env` and set:
 | `POLARIS_TENSORRT_DIR` | Optional. The TensorRT release directory containing `nvinfer_10.dll`. When set, FP16 models run on TensorRT; otherwise on CUDA. |
 | `POLARIS_MODELS_DIR` | Optional. Where model files are stored; default `models/` |
 | `POLARIS_ONNX_PROVIDER` | Optional. Forces an ONNX Runtime provider |
+| `POLARIS_BACKUP_DIR` | Optional. Where `backup.cmd` writes dumps, base backups and the WAL archive; default `data\backups`. Read when the database container is created. |
 
 Then run `start.cmd`. It installs the Python and web dependencies, starts
 the database container (creating it with `wslc` on the first run), checks the schema, starts the API on port 8000 and
