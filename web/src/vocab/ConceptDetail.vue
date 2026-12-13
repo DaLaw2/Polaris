@@ -207,7 +207,7 @@ async function remove() {
 
       <div class="inset cd-works">
         <span>作品</span>
-        <RouterLink :to="{ path: '/works', query: { concept: c.id } }">
+        <RouterLink :to="{ path: '/admin/works', query: { concept: c.id } }">
           {{ works === null ? '載入中' : n(works) }}
         </RouterLink>
       </div>

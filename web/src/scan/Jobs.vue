@@ -133,7 +133,7 @@ onMounted(load)
         <span class="job-time" :title="j.requested_at">{{ ago(j.requested_at) }}</span>
         <span class="acts">
           <RouterLink v-if="j.kind === 'check'" class="btn quiet sm"
-                      :to="{ path: '/search', query: { view: 'check', job: j.id } }">在搜尋頁開啟</RouterLink>
+                      :to="{ path: '/', query: { view: 'check', job: j.id } }">在搜尋頁開啟</RouterLink>
           <button v-if="j.run_id || j.error" class="btn quiet sm" :aria-expanded="open === j.id"
                   @click="toggle(j)">失敗清單</button>
           <button v-if="j.state === 'failed' || j.state === 'cancelled'" class="btn sm"

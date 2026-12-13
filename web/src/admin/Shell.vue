@@ -12,11 +12,11 @@ const route = useRoute()
 const toast = useToast()
 
 const NAV = [
-  { name: 'overview', to: '/', label: '總覽', due: o => o.failed_jobs },
-  { name: 'scan', to: '/scan', label: '掃描' },
-  { name: 'vocab', to: '/vocab', label: '詞彙', due: o => o.conflicts + o.unplaced },
-  { name: 'works', to: '/works', label: '作品', due: o => o.untyped_works },
-  { name: 'models', to: '/models', label: '模型' },
+  { name: 'overview', to: '/admin', label: '總覽', due: o => o.failed_jobs },
+  { name: 'scan', to: '/admin/scan', label: '掃描' },
+  { name: 'vocab', to: '/admin/vocab', label: '詞彙', due: o => o.conflicts + o.unplaced },
+  { name: 'works', to: '/admin/works', label: '作品', due: o => o.untyped_works },
+  { name: 'models', to: '/admin/models', label: '模型' },
 ]
 
 const stats = ref(null)
@@ -63,7 +63,7 @@ const card = computed(() => (route.name === 'scan' && poll.gpu?.present ? poll.g
           {{ t.label }}
           <span v-if="due(t)" class="badge orange">{{ n(due(t)) }}</span>
         </RouterLink>
-        <RouterLink to="/search" class="nav-i find">搜尋</RouterLink>
+        <RouterLink to="/" class="nav-i find">搜尋</RouterLink>
       </nav>
     </aside>
 

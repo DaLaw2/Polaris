@@ -11,7 +11,7 @@ export const readNear = v => {
 export const same = (a, b) => JSON.stringify(Object.entries(a).sort())
                            === JSON.stringify(Object.entries(b).sort())
 
-const hrefFor = query => '/search?' + new URLSearchParams(query).toString()
+const hrefFor = query => '/?' + new URLSearchParams(query).toString()
 
 /** Filter state plus its mapping to API params, the URL query and card/facet links. */
 export function useSearchUrl({ page, pageSize, similarRef, similarMode, view, checkJob, near, selectedWork, reading }) {

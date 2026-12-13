@@ -146,7 +146,7 @@ async function picked(paths) {
       const r = await api('/api/check/jobs', { method: 'POST', body: { paths } })
       queued(`檢查重複 ${ids(r)} 已排入`, {
         label: '在搜尋頁開啟',
-        run: () => router.push({ path: '/search', query: { view: 'check', job: r.job_ids[0] } }),
+        run: () => router.push({ path: '/', query: { view: 'check', job: r.job_ids[0] } }),
       })
     })
   }

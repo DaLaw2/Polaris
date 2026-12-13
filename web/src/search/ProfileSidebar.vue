@@ -29,6 +29,6 @@ const selected = computed(() => props.current ? Number(props.current) : fallback
       {{ p.name }}
     </a>
     <div class="nav-section nav-bottom">系統</div>
-    <RouterLink to="/" class="nav-item">管理</RouterLink>
+    <RouterLink to="/admin" class="nav-item">管理</RouterLink>
   </nav>
 </template>

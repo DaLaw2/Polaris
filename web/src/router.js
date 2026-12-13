@@ -9,12 +9,12 @@ import VocabView from './views/VocabView.vue'
 import WorksView from './views/WorksView.vue'
 
 function oldConsole(to) {
-  if (to.query.t === 'proc' || to.query.t === 'run') return { path: '/scan', query: { t: 'jobs' } }
+  if (to.query.t === 'proc' || to.query.t === 'run') return { path: '/admin/scan', query: { t: 'jobs' } }
 }
 
 function oldSettings(to) {
-  if (to.query.t === 'models') return { path: '/models', query: {} }
-  return { path: '/scan', query: to.query.t === 'params' ? { t: 'params' } : {} }
+  if (to.query.t === 'models') return { path: '/admin/models', query: {} }
+  return { path: '/admin/scan', query: to.query.t === 'params' ? { t: 'params' } : {} }
 }
 
 const OVERLAY = ['read', 'work']
@@ -27,8 +27,9 @@ function overlayOnly(a, b) {
 export default createRouter({
   history: createWebHistory(),
   routes: [
+    { path: '/', name: 'search', component: SearchView },
     {
-      path: '/',
+      path: '/admin',
       component: Shell,
       children: [
         { path: '', name: 'overview', component: OverviewView, beforeEnter: oldConsole },
@@ -39,7 +40,11 @@ export default createRouter({
         { path: 'settings', redirect: oldSettings },
       ],
     },
-    { path: '/search', name: 'search', component: SearchView },
+    { path: '/search', redirect: to => ({ path: '/', query: to.query }) },
+    {
+      path: '/:page(scan|vocab|works|models|settings)',
+      redirect: to => ({ path: `/admin/${to.params.page}`, query: to.query }),
+    },
     { path: '/:rest(.*)', redirect: '/' },
   ],
   scrollBehavior(to, from, saved) {

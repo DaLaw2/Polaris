@@ -13,15 +13,15 @@ const toast = useToast()
 const { stats, collections } = inject('library')
 
 const TODO = [
-  { key: 'failed_jobs', label: '失敗的工作', to: () => ({ path: '/scan', query: { t: 'jobs', state: 'failed' } }) },
-  { key: 'conflicts', label: '衝突', to: () => ({ path: '/vocab', query: { view: 'conflicts' } }) },
+  { key: 'failed_jobs', label: '失敗的工作', to: () => ({ path: '/admin/scan', query: { t: 'jobs', state: 'failed' } }) },
+  { key: 'conflicts', label: '衝突', to: () => ({ path: '/admin/vocab', query: { view: 'conflicts' } }) },
   {
     key: 'unplaced', label: '未收錄',
-    to: o => ({ path: '/vocab', query: { kind: o.unplaced_characters ? 'character' : 'series', view: 'unplaced' } }),
+    to: o => ({ path: '/admin/vocab', query: { kind: o.unplaced_characters ? 'character' : 'series', view: 'unplaced' } }),
   },
-  { key: 'characters_without_series', label: '缺系列的角色', to: () => ({ path: '/vocab', query: { kind: 'character', view: 'orphans' } }) },
-  { key: 'untyped_works', label: '類型未判定', to: () => ({ path: '/works', query: { filter: 'untyped' } }) },
-  { key: 'empty_collections', label: '沒有作品的收藏庫', to: () => ({ path: '/scan' }) },
+  { key: 'characters_without_series', label: '缺系列的角色', to: () => ({ path: '/admin/vocab', query: { kind: 'character', view: 'orphans' } }) },
+  { key: 'untyped_works', label: '類型未判定', to: () => ({ path: '/admin/works', query: { filter: 'untyped' } }) },
+  { key: 'empty_collections', label: '沒有作品的收藏庫', to: () => ({ path: '/admin/scan' }) },
 ]
 
 const o = computed(() => poll.overview)
@@ -71,7 +71,7 @@ onMounted(async () => {
   <div class="card">
     <div class="card-h">
       <b>執行中</b>
-      <RouterLink class="btn quiet sm ov-all" :to="{ path: '/scan', query: { t: 'jobs' } }">所有工作</RouterLink>
+      <RouterLink class="btn quiet sm ov-all" :to="{ path: '/admin/scan', query: { t: 'jobs' } }">所有工作</RouterLink>
     </div>
     <div v-for="j in jobs" :key="j.id" class="row-g ov-job">
       <span class="num-c ov-id">{{ j.id }}</span>
