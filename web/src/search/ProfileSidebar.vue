@@ -20,7 +20,6 @@ const selected = computed(() => props.current ? Number(props.current) : fallback
 
 <template>
   <nav class="sidenav">
-    <h2>Polaris</h2>
     <div class="nav-section">Profile</div>
     <a v-for="p in profiles" :key="p.id" :href="profileHref(p.id)"
        :class="['nav-item', { active: p.id === selected }]"
