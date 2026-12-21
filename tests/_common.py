@@ -119,7 +119,7 @@ async def run_derives(who: str = "test") -> list[int]:
 
 async def mat_matches(conn) -> None:
     """effective_tags as stored is effective_tags worked out now."""
-    cols = "work_id, category, tag, confidence, freq_ratio, avg_score"
+    cols = "work_id, category, tag, confidence, freq_ratio, avg_score, profile_id"
     live = "derived.compute_effective_tags(ARRAY(SELECT id FROM works))"
     diff = await conn.fetch(
         f"(SELECT 'live' AS side, {cols} FROM {live} "

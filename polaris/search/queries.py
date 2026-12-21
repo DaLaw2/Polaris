@@ -52,30 +52,35 @@ async def get_work(conn, folder_path: str) -> WorkAnalysis | None:
     return row_to_work(row, tags)
 
 
-async def stats(conn) -> dict:
-    """Get collection statistics."""
-    total = await conn.fetchval("SELECT COUNT(*) FROM works")
+async def stats(conn, profile: int) -> dict:
+    """Statistics over the works in one profile's collections."""
+    total = await conn.fetchval(
+        "SELECT COUNT(*) FROM work_search WHERE profile_id = $1", profile)
     by_rating = await conn.fetch(
-        "SELECT rating, COUNT(*) as cnt FROM works_effective "
-        "GROUP BY rating ORDER BY cnt DESC"
+        "SELECT rating, COUNT(*) as cnt FROM work_search "
+        "WHERE profile_id = $1 "
+        "GROUP BY rating ORDER BY cnt DESC", profile
     )
     by_color = await conn.fetch(
-        "SELECT color_mode, COUNT(*) as cnt FROM works_effective "
-        "GROUP BY color_mode ORDER BY cnt DESC"
+        "SELECT color_mode, COUNT(*) as cnt FROM work_search "
+        "WHERE profile_id = $1 "
+        "GROUP BY color_mode ORDER BY cnt DESC", profile
     )
     by_type = await conn.fetch(
-        "SELECT work_type, COUNT(*) as cnt FROM works_effective "
-        "GROUP BY work_type ORDER BY cnt DESC"
+        "SELECT work_type, COUNT(*) as cnt FROM work_search "
+        "WHERE profile_id = $1 "
+        "GROUP BY work_type ORDER BY cnt DESC", profile
     )
     top_tags = await conn.fetch(
-        "SELECT tag, COUNT(*) as cnt FROM effective_tags "
-        "WHERE category = 'general' AND visible "
-        "GROUP BY tag ORDER BY cnt DESC LIMIT 30"
+        "SELECT et.tag, COUNT(*) as cnt FROM effective_tags et "
+        "JOIN work_search w ON w.id = et.work_id "
+        "WHERE w.profile_id = $1 AND et.category = 'general' AND et.visible "
+        "GROUP BY et.tag ORDER BY cnt DESC LIMIT 30", profile
     )
     top_series = await conn.fetch(
-        "SELECT series, COUNT(*) as cnt FROM works_effective "
-        "WHERE series IS NOT NULL "
-        "GROUP BY series ORDER BY cnt DESC LIMIT 20"
+        "SELECT series, COUNT(*) as cnt FROM work_search "
+        "WHERE profile_id = $1 AND series IS NOT NULL "
+        "GROUP BY series ORDER BY cnt DESC LIMIT 20", profile
     )
 
     def tally(rows, field):

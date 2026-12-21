@@ -42,7 +42,8 @@ async def _profile(conn, profile: int | None) -> tuple[int, bool]:
     if profile is None:
         profile = await profiles.profile_for(conn)
     row = await conn.fetchrow(
-        "SELECT id, maintained FROM model_profiles WHERE id = $1", profile)
+        "SELECT id, maintained FROM model_profiles WHERE id = $1::bigint",
+        profile)
     if row is None:
         raise refuse(404, "profile_not_found", "no such model profile",
                      profile=profile)

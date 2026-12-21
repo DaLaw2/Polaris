@@ -9,7 +9,9 @@ from pydantic import BaseModel
 
 from polaris import state
 from polaris.derivation import derive
+from polaris.derivation.api import _profile
 from polaris.jobs import worker
+from polaris.models import profiles
 from polaris.search import queries
 from polaris.search.engine import scope
 from polaris.shared.db import data_version
@@ -21,8 +23,8 @@ from polaris.vocabulary.terms import TermError
 router = APIRouter()
 
 
-_series_display_cache: dict[str, str] = {}
-_author_display_cache: dict[str, str] = {}
+_series_display_cache: dict[tuple, str] = {}
+_author_display_cache: dict[tuple, str] = {}
 
 
 async def _sync_vocabulary() -> None:
@@ -45,29 +47,37 @@ async def _vocabulary_changed() -> None:
     _author_display_cache.clear()
 
 
+async def _profile_id(profile: int | None) -> int:
+    """The profile asked for, else the default one; an unknown one is
+    refused."""
+    async with state.store.acquire() as conn:
+        return (await _profile(conn, profile))[0]
+
+
 @router.get("/api/tags/hidden")
-async def list_hidden_tags():
-    """List all hidden tags."""
-    return await state.entity_mgr.list_hidden()
+async def list_hidden_tags(profile: int | None = None):
+    """List the tags a profile hides."""
+    return await state.entity_mgr.list_hidden(await _profile_id(profile))
 
 
 @router.post("/api/tags/hide")
-async def hide_tag(tag: str = Query(...)):
-    """Hide a tag from UI display."""
-    await state.entity_mgr.hide_tag(tag)
+async def hide_tag(tag: str = Query(...), profile: int | None = None):
+    """Hide a tag from UI display in a profile."""
+    await state.entity_mgr.hide_tag(await _profile_id(profile), tag)
     return {"ok": True}
 
 
 @router.post("/api/tags/show")
-async def show_tag(tag: str = Query(...)):
-    """Un-hide a tag."""
-    await state.entity_mgr.show_tag(tag)
+async def show_tag(tag: str = Query(...), profile: int | None = None):
+    """Un-hide a tag in a profile."""
+    await state.entity_mgr.show_tag(await _profile_id(profile), tag)
     return {"ok": True}
 
 
 @router.get("/api/tags/all")
-async def all_tags(limit: int = Query(2000, ge=1, le=20000)):
-    """Every tag the library actually carries, hidden ones included.
+async def all_tags(limit: int = Query(2000, ge=1, le=20000),
+                   profile: int | None = None):
+    """Every tag a profile's works actually carry, hidden ones included.
 
     Hiding used to be a text box: type the tag exactly and it disappears.
     Nobody hides a tag they have not seen, and nobody can spell thousands
@@ -84,14 +94,17 @@ async def all_tags(limit: int = Query(2000, ge=1, le=20000)):
     the first of them.
     """
     async with state.store.acquire() as conn:
+        pid, _ = await _profile(conn, profile)
         rows = await conn.fetch(
             """
             WITH per AS (
                 SELECT tag, category, COUNT(DISTINCT work_id) AS n
-                FROM work_tags GROUP BY tag, category
+                FROM work_tags WHERE profile_id = $2
+                GROUP BY tag, category
             ), total AS (
                 SELECT tag, COUNT(DISTINCT work_id) AS works
-                FROM work_tags GROUP BY tag
+                FROM work_tags WHERE profile_id = $2
+                GROUP BY tag
             )
             SELECT p.tag,
                    (array_agg(p.category ORDER BY p.n DESC, p.category))[1]
@@ -104,20 +117,28 @@ async def all_tags(limit: int = Query(2000, ge=1, le=20000)):
             FROM per p
             JOIN total t ON t.tag = p.tag
             LEFT JOIN tag_translations e ON e.tag = p.tag
-            LEFT JOIN hidden_tags      h ON h.tag = p.tag
+            LEFT JOIN hidden_tags      h ON h.tag = p.tag AND h.profile_id = $2
             GROUP BY p.tag, t.works, e.display_zh, h.tag
             ORDER BY t.works DESC, p.tag
             LIMIT $1
             """,
-            limit)
+            limit, pid)
     return [dict(r) for r in rows]
+
+
+_UNPLACED = """t.profile_id = $1 AND t.category = $2 AND NOT EXISTS (
+                SELECT 1 FROM term_map tm JOIN concepts c ON c.id = tm.concept_id
+                WHERE lower(tm.term) = lower(t.tag)
+                  AND (c.profile_id = $1 OR c.profile_id IS NULL))"""
 
 
 @router.get("/api/vocabulary/unplaced")
 async def unplaced_terms(category: str = Query("character"),
                          kind: str = Query("character"),
-                         limit: int = Query(200, ge=1, le=2000)):
-    """Strings the models emit that no concept claims, worst first.
+                         limit: int = Query(200, ge=1, le=2000),
+                         profile: int | None = None):
+    """Strings the models emit on a profile's works that none of its
+    concepts claims, worst first.
 
     The other half of `/api/concepts`. That one lists the things this
     library knows about; this lists the words it hears and cannot place.
@@ -137,31 +158,30 @@ async def unplaced_terms(category: str = Query("character"),
     past `limit` too.
     """
     async with state.store.acquire() as conn:
+        pid, _ = await _profile(conn, profile)
         asserts = bool(await conn.fetchval(
             "SELECT model_mappable FROM claim_fields WHERE field = $1", kind))
         rows = await conn.fetch(
-            """
+            f"""
             SELECT t.tag, t.category,
                    COUNT(DISTINCT t.work_id) AS works,
                    e.display_zh AS zh
             FROM work_tags t
-            LEFT JOIN term_map tm ON lower(tm.term) = lower(t.tag)
             LEFT JOIN tag_translations e ON e.tag = t.tag
-            WHERE tm.id IS NULL AND t.category = $1
+            WHERE {_UNPLACED}
             GROUP BY t.tag, t.category, e.display_zh
             ORDER BY COUNT(DISTINCT t.work_id) DESC, t.tag
-            LIMIT $2
+            LIMIT $3
             """,
-            category, limit)
+            pid, category, limit)
         counts = await conn.fetchrow(
-            """
+            f"""
             SELECT COUNT(DISTINCT t.tag) AS total,
                    COUNT(DISTINCT t.work_id) AS works
             FROM work_tags t
-            LEFT JOIN term_map tm ON lower(tm.term) = lower(t.tag)
-            WHERE tm.id IS NULL AND t.category = $1
+            WHERE {_UNPLACED}
             """,
-            category)
+            pid, category)
     return {"kind": kind, "category": category, "asserts": asserts,
             "total": counts["total"],
             "works": counts["works"] if asserts else 0,
@@ -170,8 +190,10 @@ async def unplaced_terms(category: str = Query("character"),
 
 @router.post("/api/vocabulary/place")
 async def place_unplaced(category: str = Query("character"),
-                         kind: str = Query("character")):
-    """Make a concept of every word in that category nobody has placed.
+                         kind: str = Query("character"),
+                         profile: int | None = None):
+    """Make a concept of every word in that category this profile has not
+    placed.
 
     Nothing is inferred here. The tagger reported the category, so it is
     the tagger saying the word names a character; `tag_translations` is a
@@ -184,36 +206,35 @@ async def place_unplaced(category: str = Query("character"),
     to. Those are `term_map` rows and `concepts.parent_id`, and they are
     what the ledger below the list is for.
 
-    The rows are written here; re-deriving the works they name is one
-    derive job per maintained profile, whose ids come back in `jobs`.
+    The rows are written here; re-deriving the works they name is a
+    derive job, whose id comes back in `jobs`.
     """
     async with state.store.acquire() as conn:
         async with conn.transaction():
+            pid, _ = await _profile(conn, profile)
             rows = await conn.fetch(
-                """
-                SELECT DISTINCT t.tag
-                FROM work_tags t
-                LEFT JOIN term_map tm ON lower(tm.term) = lower(t.tag)
-                WHERE tm.id IS NULL AND t.category = $1
-                """,
-                category)
+                f"SELECT DISTINCT t.tag FROM work_tags t WHERE {_UNPLACED}",
+                pid, category)
             for r in rows:
-                cid = await terms_module.concept(conn, kind, r["tag"])
+                cid = await terms_module.concept(conn, pid, kind, r["tag"])
                 await terms_module.map_term(conn, r["tag"], cid)
-            works = await derive.works_naming(conn, [r["tag"] for r in rows])
+            works = await derive.works_naming(
+                conn, [r["tag"] for r in rows], pid)
             jobs = await _queue_derive(conn, works)
     await _vocabulary_changed()
     return {"placed": len(rows), "works": len(works), "jobs": jobs}
 
 
 @router.get("/api/terms/conflicts")
-async def term_conflicts():
-    """Strings that name two things at once where that is a contradiction.
+async def term_conflicts(profile: int | None = None):
+    """Strings that name two things at once in a profile where that is a
+    contradiction.
 
     A search-only synonym broadens on purpose. A mapping that also names
     works turns one model tag into two claims.
     """
     async with state.store.acquire() as conn:
+        pid, _ = await _profile(conn, profile)
         rows = await conn.fetch(
             """
             SELECT lower(t.term) AS term,
@@ -224,10 +245,11 @@ async def term_conflicts():
             FROM term_map t
             JOIN concepts c ON c.id = t.concept_id
             WHERE NOT t.search_only
+              AND (c.profile_id = $1 OR c.profile_id IS NULL)
             GROUP BY lower(t.term)
             HAVING COUNT(DISTINCT t.concept_id) > 1
             ORDER BY lower(t.term)
-            """)
+            """, pid)
     return [{**dict(r), "concepts": json.loads(r["concepts"]), "asserts": True}
             for r in rows]
 
@@ -355,7 +377,8 @@ _TAG_ROWS_SQL = """
     FROM (
         SELECT 'model' AS layer, t.tag, t.freq_ratio, t.avg_score,
                h.tag IS NULL AS visible
-        FROM work_tags t LEFT JOIN hidden_tags h ON h.tag = t.tag
+        FROM work_tags t
+        LEFT JOIN hidden_tags h ON h.tag = t.tag AND h.profile_id = $2
         WHERE t.work_id = $1 AND t.category = 'general'
         UNION ALL
         SELECT 'result', e.tag, e.freq_ratio, e.avg_score, e.visible
@@ -364,7 +387,7 @@ _TAG_ROWS_SQL = """
     ) x
     LEFT JOIN LATERAL (
         SELECT c.id FROM concepts c
-        WHERE c.kind = 'tag'
+        WHERE c.kind = 'tag' AND c.profile_id = $2
           AND (lower(c.slug) = lower(x.tag)
                OR EXISTS (SELECT 1 FROM term_map tm
                           WHERE tm.concept_id = c.id AND NOT tm.search_only
@@ -414,7 +437,9 @@ async def _work_claims(conn, work_id: int) -> dict:
         for v in f["model"]:
             v["excluded"] = v["concept_id"] in struck
     if "tag" in out:
-        tags = await conn.fetch(_TAG_ROWS_SQL, work_id)
+        tags = await conn.fetch(
+            _TAG_ROWS_SQL, work_id,
+            await profiles.profile_for(conn, work["collection"]))
         kept = {r["tag"] for r in tags if r["layer"] == "result"}
         out["tag"]["model"] = []
         out["tag"]["result"] = []
@@ -440,10 +465,13 @@ async def work_claims(work_id: int):
 @router.post("/api/works/{work_id}/claims")
 async def add_work_claim(work_id: int, req: ClaimRequest):
     """Claim a value for a field, or with `negated` that it is not so, then
-    re-derive the work. A string nothing names is refused unless `create`."""
+    re-derive the work. The value names a concept of the profile the work's
+    collection is bound to; a string nothing names is refused unless
+    `create`."""
     async with state.store.acquire() as conn:
         async with conn.transaction():
-            await _work_row(conn, work_id)
+            work = await _work_row(conn, work_id)
+            profile = await profiles.profile_for(conn, work["collection"])
             if await conn.fetchval(
                     "SELECT 1 FROM claim_fields WHERE field = $1",
                     req.field) is None:
@@ -456,10 +484,13 @@ async def add_work_claim(work_id: int, req: ClaimRequest):
                     raise refuse(409, "concept_kind_mismatch",
                                  f"a {row['kind']} cannot fill {req.field}",
                                  kind=row["kind"], field=req.field)
+                if row["profile_id"] not in (None, profile):
+                    raise _other_profile()
                 cid = row["id"]
             elif (req.value or "").strip():
                 value = req.value.strip()
-                cid = await terms_module.find_concept(conn, req.field, value)
+                cid = await terms_module.find_concept(
+                    conn, profile, req.field, value)
                 if cid is None and not req.create:
                     raise refuse(409, "concept_unknown",
                                  f"no {req.field} is named {value!r}",
@@ -469,7 +500,8 @@ async def add_work_claim(work_id: int, req: ClaimRequest):
                         raise refuse(409, "concept_enum",
                                      f"{req.field} values are fixed",
                                      kind=req.field)
-                    cid = await terms_module.concept(conn, req.field, value)
+                    cid = await terms_module.concept(
+                        conn, profile, req.field, value)
             else:
                 raise refuse(400, "value_required",
                              "name a concept_id or a value")
@@ -523,18 +555,22 @@ _WORK_FILTERS = {
 async def list_works(
         filter: Literal["untyped", "no_artist", "claimed", "negated"] | None = None,
         concept: int | None = None, q: str | None = None,
-        limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)):
-    """Works, each in its collection's profile, narrowed by a filter, a concept they
-    carry, and text in the title or path; `total` counts past the page."""
+        limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0),
+        profile: int | None = None):
+    """A profile's works, narrowed by a filter, a concept they carry, and
+    text in the title or path; `total` counts past the page."""
     sql = (_WORK_FILTERS[filter] if filter else "TRUE") + """
         AND ($1::int IS NULL OR w.id IN (SELECT work_id FROM work_claims_ranked
                                          WHERE concept_id = $1))
-        AND ($2::text IS NULL OR w.title ILIKE $2 OR w.folder_path ILIKE $2)"""
+        AND ($2::text IS NULL OR w.title ILIKE $2 OR w.folder_path ILIKE $2)
+        AND w.profile_id = $3"""
     text = (q or "").strip()
     like = "%" + re.sub(r"([\\%_])", r"\\\1", text) + "%" if text else None
     async with state.store.acquire() as conn:
+        pid, _ = await _profile(conn, profile)
         total = await conn.fetchval(
-            f"SELECT COUNT(*) FROM work_search w WHERE {sql}", concept, like)
+            f"SELECT COUNT(*) FROM work_search w WHERE {sql}",
+            concept, like, pid)
         rows = await conn.fetch(
             f"""
             SELECT p.id, p.title, p.folder_path, p.collection, p.work_type,
@@ -544,12 +580,12 @@ async def list_works(
             FROM (SELECT w.id, w.title, w.folder_path, w.collection,
                          w.work_type, w.artist
                   FROM work_search w WHERE {sql}
-                  ORDER BY w.title, w.id LIMIT $3 OFFSET $4) p
+                  ORDER BY w.title, w.id LIMIT $4 OFFSET $5) p
             LEFT JOIN work_claims c ON c.work_id = p.id
             GROUP BY p.id, p.title, p.folder_path, p.collection, p.work_type,
                      p.artist
             ORDER BY p.title, p.id
-            """, concept, like, limit, offset)
+            """, concept, like, pid, limit, offset)
     return {"total": total, "items": [dict(r) for r in rows]}
 
 
@@ -584,12 +620,17 @@ ENUM_KINDS = ("rating", "color_mode", "work_type")
 
 async def _concept(conn, concept_id: int):
     row = await conn.fetchrow(
-        "SELECT id, kind, slug, parent_id FROM concepts WHERE id = $1",
-        concept_id)
+        "SELECT id, profile_id, kind, slug, parent_id FROM concepts "
+        "WHERE id = $1", concept_id)
     if row is None:
         raise refuse(404, "concept_not_found", "no such concept",
                      id=concept_id)
     return row
+
+
+def _other_profile():
+    return refuse(409, "concept_profile_mismatch",
+                  "that concept belongs to another model profile")
 
 
 def _fixed(row) -> None:
@@ -637,17 +678,21 @@ async def _queue_derive(conn, works) -> list[int]:
 
 
 async def _rederive_concept(conn, concept_id: int) -> list[int]:
+    profile = (await _concept(conn, concept_id))["profile_id"]
     named = [r["term"] for r in await conn.fetch(
         "SELECT term FROM term_map WHERE concept_id = $1 OR concept_id "
         "IN (SELECT id FROM concepts WHERE parent_id = $1) "
         "UNION SELECT slug FROM concepts WHERE id = $1", concept_id)]
-    return await _queue_derive(conn, await derive.works_naming(conn, named))
+    return await _queue_derive(
+        conn, await derive.works_naming(conn, named, profile))
 
 
 @router.get("/api/concepts")
-async def list_concepts(kind: str = Query(...)):
-    """Every concept of one kind, with the strings that name it."""
+async def list_concepts(kind: str = Query(...), profile: int | None = None):
+    """Every concept of one kind in a profile, with the strings that name
+    it. The shared kinds are the same in every profile."""
     async with state.store.acquire() as conn:
+        pid, _ = await _profile(conn, profile)
         rows = await conn.fetch(
             """
             SELECT c.id, c.kind, c.slug, c.display_zh, c.note, c.parent_id,
@@ -661,21 +706,22 @@ async def list_concepts(kind: str = Query(...)):
                             '[]') AS terms
             FROM concepts c
             LEFT JOIN term_map t ON t.concept_id = c.id
-            WHERE c.kind = $1
+            WHERE c.kind = $1 AND (c.profile_id = $2 OR c.profile_id IS NULL)
             GROUP BY c.id
             ORDER BY c.slug
             """,
-            kind)
+            kind, pid)
         return [{**dict(r), "terms": json.loads(r["terms"])} for r in rows]
 
 
 @router.post("/api/concepts")
-async def create_concept(req: ConceptRequest):
-    """Record that a thing exists, and which strings name it."""
+async def create_concept(req: ConceptRequest, profile: int | None = None):
+    """Record that a thing exists in a profile, and which strings name it."""
     async with state.store.acquire() as conn:
         async with conn.transaction():
+            pid, _ = await _profile(conn, profile)
             cid = await terms_module.concept(
-                conn, req.kind, req.slug,
+                conn, pid, req.kind, req.slug,
                 display_zh=req.display_zh, note=req.note)
             mapped = [await terms_module.map_term(
                           conn, term, cid, search_only=req.search_only)
@@ -704,8 +750,10 @@ async def edit_concept(concept_id: int, req: ConceptEdit):
                     _fixed(row)
                     other = await conn.fetchval(
                         "SELECT id FROM concepts WHERE kind = $1 "
-                        "AND lower(slug) = lower($2) AND id <> $3",
-                        row["kind"], fields["slug"], concept_id)
+                        "AND lower(slug) = lower($2) AND id <> $3 "
+                        "AND profile_id IS NOT DISTINCT FROM $4::smallint",
+                        row["kind"], fields["slug"], concept_id,
+                        row["profile_id"])
                     if other is not None:
                         raise refuse(409, "concept_exists",
                                      f"a {row['kind']} named "
@@ -713,12 +761,14 @@ async def edit_concept(concept_id: int, req: ConceptEdit):
                                      id=other, slug=fields["slug"])
             parent = fields.get("parent_id")
             if parent is not None:
-                kind = await conn.fetchval(
-                    "SELECT kind FROM concepts WHERE id = $1", parent)
-                if kind != "series":
+                above = await conn.fetchrow(
+                    "SELECT kind, profile_id FROM concepts WHERE id = $1", parent)
+                if above is None or above["kind"] != "series":
                     raise refuse(400, "parent_not_series",
                                  "a parent must be a series concept",
                                  parent_id=parent)
+                if above["profile_id"] != row["profile_id"]:
+                    raise _other_profile()
                 if concept_id in await _ancestors(conn, parent):
                     raise refuse(409, "parent_cycle",
                                  "that parent sits below this concept",
@@ -735,9 +785,9 @@ async def edit_concept(concept_id: int, req: ConceptEdit):
 
 @router.post("/api/concepts/{concept_id}/merge")
 async def merge_concept(concept_id: int, req: MergeRequest):
-    """Move a concept's terms, claims and children onto another of its kind,
-    then delete it. Where both hold the same term or claim, `into` wins; the
-    old slug stays behind as a search alias of `into`."""
+    """Move a concept's terms, claims and children onto another of its kind
+    and profile, then delete it. Where both hold the same term or claim,
+    `into` wins; the old slug stays behind as a search alias of `into`."""
     async with state.store.acquire() as conn:
         async with conn.transaction():
             src = await _concept(conn, concept_id)
@@ -750,6 +800,8 @@ async def merge_concept(concept_id: int, req: MergeRequest):
                              f"cannot merge a {src['kind']} into a "
                              f"{dst['kind']}", kind=src["kind"],
                              into_kind=dst["kind"])
+            if src["profile_id"] != dst["profile_id"]:
+                raise _other_profile()
             _fixed(src)
             if concept_id in await _ancestors(conn, req.into):
                 raise refuse(409, "parent_cycle",
@@ -817,11 +869,22 @@ async def delete_concept(concept_id: int):
 
 
 @router.get("/api/terms")
-async def lookup_term(q: str = Query(...), search_only: bool | None = None):
-    """What a string currently means, with the mapping ids."""
+async def lookup_term(q: str = Query(...), search_only: bool | None = None,
+                      profile: int | None = None):
+    """What a string currently means in a profile, with the mapping ids."""
     async with state.store.acquire() as conn:
+        pid, _ = await _profile(conn, profile)
         return {"term": q, "mappings": await terms_module.lookup(
-            conn, q, search_only=search_only)}
+            conn, pid, q, search_only=search_only)}
+
+
+async def _term(conn, term_id: int):
+    row = await conn.fetchrow(
+        "SELECT t.term, c.profile_id FROM term_map t "
+        "JOIN concepts c ON c.id = t.concept_id WHERE t.id = $1", term_id)
+    if row is None:
+        raise refuse(404, "term_not_found", "no such mapping")
+    return row
 
 
 @router.patch("/api/terms/{term_id}")
@@ -830,12 +893,10 @@ async def edit_term(term_id: int, req: TermEdit):
     and rebuild what it names."""
     async with state.store.acquire() as conn:
         async with conn.transaction():
-            term = await terms_module.set_search_only(
-                conn, term_id, req.search_only)
-            if term is None:
-                raise refuse(404, "term_not_found", "no such mapping")
+            term, owner = await _term(conn, term_id)
+            await terms_module.set_search_only(conn, term_id, req.search_only)
             jobs = await _queue_derive(
-                conn, await derive.works_naming(conn, [term]))
+                conn, await derive.works_naming(conn, [term], owner))
     await _vocabulary_changed()
     return {"id": term_id, "term": term, "search_only": req.search_only,
             "jobs": jobs}
@@ -846,20 +907,20 @@ async def unmap_term(term_id: int):
     """Delete a mapping, and rebuild what it named."""
     async with state.store.acquire() as conn:
         async with conn.transaction():
-            term = await conn.fetchval(
-                "SELECT term FROM term_map WHERE id = $1", term_id)
-            if not await terms_module.unmap_term(conn, term_id):
-                raise refuse(404, "term_not_found", "no such mapping")
+            term, owner = await _term(conn, term_id)
+            await terms_module.unmap_term(conn, term_id)
             jobs = await _queue_derive(
-                conn, await derive.works_naming(conn, [term]))
+                conn, await derive.works_naming(conn, [term], owner))
     await state.entity_mgr.refresh_cache()
     return {"id": term_id, "deleted": True, "jobs": jobs}
 
 
 @router.get("/api/resolve")
-async def resolve_name(name: str = Query(...), kind: str | None = None):
-    """What a name means, per the curated mappings."""
-    result = await state.entity_mgr.resolve_name(name, kind)
+async def resolve_name(name: str = Query(...), kind: str | None = None,
+                       profile: int | None = None):
+    """What a name means in a profile, per the curated mappings."""
+    result = await state.entity_mgr.resolve_name(
+        await _profile_id(profile), name, kind)
     return result or {"error": "not found"}
 
 
@@ -892,14 +953,14 @@ async def vocabulary(collection: str | None = Query(None),
     The answer is kept until the data version moves.
     """
     async with state.store.acquire() as conn:
-        _, _, own = await scope(conn, None, profile)
+        profile, _, own = await scope(conn, None, profile)
         seen = await data_version(conn)
-        key = (collection, tuple(own))
+        key = (collection, profile, tuple(own))
         hit = _vocabulary_cache.get(key)
         if hit and hit[0] == seen:
             return hit[1]
-        columns = await conn.fetch(_VOCAB_COLUMNS_SQL, collection, own)
-        tags = await conn.fetch(_VOCAB_TAGS_SQL, collection, own)
+        columns = await conn.fetch(_VOCAB_COLUMNS_SQL, collection, own, profile)
+        tags = await conn.fetch(_VOCAB_TAGS_SQL, collection, own, profile)
 
     out: dict[tuple[str, str], dict] = {}
     for r in columns:
@@ -954,6 +1015,7 @@ _VOCAB_COLUMNS_SQL = """
                  WHERE t.concept_id = c.id AND t.term <> v.value
                  ORDER BY t.term) AS aliases
     FROM v LEFT JOIN concepts c ON c.kind = v.field AND c.slug = v.value
+                               AND (c.profile_id = $3 OR c.profile_id IS NULL)
 """
 
 _VOCAB_TAGS_SQL = """
@@ -964,7 +1026,8 @@ _VOCAB_TAGS_SQL = """
             SELECT lower(c.slug) AS term
             UNION SELECT lower(t.term) FROM term_map t
                   WHERE t.concept_id = c.id AND NOT t.search_only) x
-        WHERE c.kind IN ('tag', 'character', 'artist', 'series')
+        WHERE c.profile_id = $3
+          AND c.kind IN ('tag', 'character', 'artist', 'series')
         ORDER BY c.kind, x.term, c.id)
     SELECT g.value, g.category, g.works,
            ARRAY(SELECT DISTINCT a FROM unnest(g.aliases || ARRAY(

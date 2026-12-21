@@ -339,11 +339,13 @@ async def check_job_items(job_id: int, verdict: str | None = Query(None),
         by_work = await queries.tags_by_work(conn, ids)
         found = await conn.fetch(
             "SELECT * FROM works_effective WHERE id = ANY($1::int[])", ids)
+        homes = dict(await conn.fetch("SELECT name, profile_id FROM collections"))
 
     works = {}
     for row in found:
         analysis = queries.row_to_work(row, by_work.get(row["id"], []))
-        works[row["id"]] = await _work_to_item_resolved(analysis)
+        works[row["id"]] = await _work_to_item_resolved(
+            analysis, homes.get(row["collection"]))
 
     sizes = await asyncio.to_thread(
         lambda: {i: _size(Path(w.folder_path)) for i, w in works.items()})

@@ -8,6 +8,7 @@ import time
 from fastapi import APIRouter, Query
 
 from polaris import config, state
+from polaris.derivation.api import _profile
 from polaris.jobs import worker
 from polaris.shared.errors import refuse
 
@@ -137,42 +138,51 @@ async def scan_worker_log(lines: int = Query(50, ge=1, le=500)):
 
 
 @router.get("/api/overview")
-async def overview():
+async def overview(profile: int | None = None):
     """Every count the overview shows, and the jobs queued or running, in
-    one read cheap enough to poll."""
+    one read cheap enough to poll. What concerns works and vocabulary is one
+    profile's; jobs and empty collections are everyone's."""
     async with state.store.acquire() as conn:
+        pid, _ = await _profile(conn, profile)
         counts = await conn.fetchrow(
             """
             SELECT
               (SELECT COUNT(*) FROM scan_jobs WHERE state = 'failed')
                   AS failed_jobs,
               (SELECT COUNT(*) FROM (
-                   SELECT 1 FROM term_map WHERE NOT search_only
-                   GROUP BY lower(term)
-                   HAVING COUNT(DISTINCT concept_id) > 1) x) AS conflicts,
+                   SELECT 1 FROM term_map t JOIN concepts c ON c.id = t.concept_id
+                   WHERE NOT t.search_only
+                     AND (c.profile_id = $1 OR c.profile_id IS NULL)
+                   GROUP BY lower(t.term)
+                   HAVING COUNT(DISTINCT t.concept_id) > 1) x) AS conflicts,
               (SELECT COUNT(*) FROM concepts
-               WHERE kind = 'character' AND parent_id IS NULL)
+               WHERE kind = 'character' AND parent_id IS NULL
+                 AND profile_id = $1)
                   AS characters_without_series,
-              (SELECT COUNT(*) FROM work_search WHERE work_type IS NULL)
+              (SELECT COUNT(*) FROM work_search
+               WHERE work_type IS NULL AND profile_id = $1)
                   AS untyped_works,
               (SELECT COUNT(*) FROM collections c
                WHERE c.searchable AND NOT EXISTS (
                    SELECT 1 FROM work_paths p
                    WHERE p.collection = c.name AND p.present))
                   AS empty_collections
-            """)
+            """, pid)
         unplaced = dict(await conn.fetch(
             """
             SELECT t.category, COUNT(*)
             FROM (SELECT DISTINCT category, tag FROM work_tags
-                  WHERE category IN ('character', 'copyright')) t
+                  WHERE profile_id = $1
+                    AND category IN ('character', 'copyright')) t
             JOIN claim_fields f ON f.model_mappable
              AND f.field = CASE t.category WHEN 'copyright' THEN 'series'
                                            ELSE t.category END
             WHERE NOT EXISTS (SELECT 1 FROM term_map tm
-                              WHERE lower(tm.term) = lower(t.tag))
+                              JOIN concepts c ON c.id = tm.concept_id
+                              WHERE lower(tm.term) = lower(t.tag)
+                                AND (c.profile_id = $1 OR c.profile_id IS NULL))
             GROUP BY t.category
-            """))
+            """, pid))
         jobs = await conn.fetch(
             f"SELECT {worker.JOB_COLUMNS} FROM scan_jobs "
             "WHERE state IN ('running', 'queued') "

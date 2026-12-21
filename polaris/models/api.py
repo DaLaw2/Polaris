@@ -559,9 +559,9 @@ async def edit_model_profile(profile_id: int, req: ProfileEdit):
 async def delete_model_profile(profile_id: int):
     """Forget a profile and everything derived for it.
 
-    Refused while a collection is bound to it or a queued or running job
-    still needs it. Finished jobs keep their history and lose only the
-    name of the profile.
+    Refused while a collection is bound to it, a queued or running job still
+    needs it, or it still has concepts or hidden tags. Finished jobs keep
+    their history and lose only the name of the profile.
     """
     async with state.store.acquire() as conn:
         async with conn.transaction():
@@ -578,6 +578,16 @@ async def delete_model_profile(profile_id: int):
                 raise refuse(409, "profile_has_jobs",
                              f"{jobs:,} unfinished jobs still name "
                              f"{row['name']}", jobs=jobs)
+            held = await conn.fetchrow(
+                "SELECT (SELECT COUNT(*) FROM concepts WHERE profile_id = $1) "
+                "           AS concepts, "
+                "       (SELECT COUNT(*) FROM hidden_tags WHERE profile_id = $1) "
+                "           AS hidden_tags", profile_id)
+            if any(held.values()):
+                raise refuse(409, "profile_has_vocabulary",
+                             f"{row['name']} still has {held['concepts']:,} "
+                             f"concepts and {held['hidden_tags']:,} hidden tags",
+                             **dict(held))
             await conn.execute(
                 "UPDATE scan_jobs SET model_profile_id = NULL "
                 "WHERE model_profile_id = $1", profile_id)

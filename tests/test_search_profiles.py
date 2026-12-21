@@ -5,11 +5,12 @@
 import asyncio
 import inspect
 
-from _common import dsn, mat_matches, observed
+from _common import dsn, mat_matches, observed, refused, run_derives
 
 DSN = dsn()
 
 from polaris import state  # noqa: E402
+from polaris.jobs import api as jobs_api  # noqa: E402
 from polaris.models import profiles  # noqa: E402
 from polaris.models.backends.base import RawScore  # noqa: E402
 from polaris.observation import ingest  # noqa: E402
@@ -34,6 +35,8 @@ def call(fn, **kw):
 
 async def clean(conn):
     await mat_matches(conn)
+    await conn.execute("DELETE FROM work_claims WHERE work_id IN "
+                       "(SELECT id FROM works WHERE content_key LIKE 'sp-%')")
     await conn.execute("DELETE FROM works WHERE content_key LIKE 'sp-%'")
     await conn.execute("DELETE FROM scan_runs WHERE params @> $1::jsonb",
                        '{"test": "search-profiles"}')
@@ -42,6 +45,12 @@ async def clean(conn):
         await conn.execute(
             f"DELETE FROM {t} WHERE model_version_id IN "
             "(SELECT id FROM model_versions WHERE backend = ANY($1::text[]))", [B1, B2])
+    await conn.execute("DELETE FROM scan_jobs WHERE kind = 'derive'")
+    sp = "(SELECT id FROM concepts WHERE slug LIKE 'sp-%')"
+    await conn.execute(f"DELETE FROM term_map WHERE concept_id IN {sp}")
+    await conn.execute(f"DELETE FROM derived.work_model_claims WHERE concept_id IN {sp}")
+    await conn.execute("DELETE FROM concepts WHERE slug LIKE 'sp-%'")
+    await conn.execute("DELETE FROM hidden_tags WHERE tag LIKE 'sp-%'")
     await conn.execute("DELETE FROM model_profiles WHERE name = $1", OTHER)
 
 
@@ -57,6 +66,149 @@ async def bind(conn, profile, backend):
 
 def names(results):
     return [r.work.folder_name for r in results]
+
+
+async def make(profile, kind, slug, *terms, search_only=True, zh=None):
+    made = await vocab_api.create_concept(vocab_api.ConceptRequest(
+        kind=kind, slug=slug, display_zh=zh, terms=list(terms),
+        search_only=search_only), profile)
+    return made["id"]
+
+
+async def found(profile, **kw):
+    out = await call(api.search_faceted, profile=profile, **kw)
+    return sorted(names(out["results"]))
+
+
+async def artists(ids):
+    async with state.store.acquire() as conn:
+        return [await conn.fetchval("SELECT artist FROM work_search WHERE id = $1", ids[k])
+                for k in ("a", "x")]
+
+
+async def same_artist(ids, p1, p2):
+    mine = await make(p1, "artist", "sp-artist", zh="甲")
+    theirs = await make(p2, "artist", "sp-artist", zh="乙")
+    assert mine != theirs
+    claim = vocab_api.ClaimRequest
+    for key in ("a", "x"):
+        await vocab_api.add_work_claim(ids[key], claim(field="artist", value="SP-Artist"))
+    for p, coll, key, zh in ((p1, C1, "a", "甲"), (p2, C2, "x", "乙")):
+        out = (await call(api.search_faceted, artist="sp-artist", profile=p))["results"]
+        assert [(r.work.folder_name, r.work.artist_display) for r in out] == [(key, zh)], out
+        assert (await api.get_work(path=f"/{coll}/{key}")).artist_display == zh
+        listed = {c["slug"]: c["display"] for c in await vocab_api.list_concepts("artist", p)}
+        assert listed["sp-artist"] == zh, listed
+    print("  ok  one artist name is two concepts, each shown under its own profile")
+
+    await make(p2, "artist", "sp-artist", "sp-alias")
+    assert await found(p2, artist="sp-alias") == ["x"]
+    assert await found(p1, artist="sp-alias") == []
+    assert names(await state.engine.search_tags(["sp-alias"], profile=p2)) == ["x"]
+    assert await state.engine.search_tags(["sp-alias"], profile=p1) == []
+    mgr = state.entity_mgr
+    assert mgr.resolve_filter(p2, "SP-Alias") == ("artist", "sp-artist")
+    assert mgr.resolve_filter(p1, "sp-alias") is mgr.resolve_filter(32000, "sp-alias") is None
+    assert (await vocab_api.lookup_term("sp-alias", None, p1))["mappings"] == []
+    assert await vocab_api.resolve_name("sp-alias", None, p1) == {"error": "not found"}
+    lang = await make(p2, "language", "sp-lang", "sp-lang-alias")
+    for p in (p1, p2):
+        assert mgr.resolve_filter(p, "sp-lang-alias") == ("language", "sp-lang")
+        assert lang in {c["id"] for c in await vocab_api.list_concepts("language", p)}
+    print("  ok  an alias widens one profile's search only; a language is everyone's")
+
+    await run_derives()
+    third = await make(p1, "artist", "sp-third")
+    out = await vocab_api.edit_concept(theirs, vocab_api.ConceptEdit(slug="sp-third"))
+    assert out["works"] == 1, out
+    assert set(await run_derives()) == {p2}
+    assert await artists(ids) == ["sp-artist", "sp-third"]
+    await refused(vocab_api.edit_concept(mine, vocab_api.ConceptEdit(slug="SP-Third")),
+                  409, "concept_exists")
+    series = await make(p2, "series", "sp-series")
+    target = await make(p2, "artist", "sp-target")
+    for bad in (vocab_api.merge_concept(mine, vocab_api.MergeRequest(into=target)),
+                vocab_api.edit_concept(mine, vocab_api.ConceptEdit(parent_id=series)),
+                vocab_api.add_work_claim(ids["a"], claim(field="artist", concept_id=theirs))):
+        await refused(bad, 409, "concept_profile_mismatch")
+    await vocab_api.merge_concept(theirs, vocab_api.MergeRequest(into=target))
+    assert set(await run_derives()) == {p2}
+    assert await artists(ids) == ["sp-artist", "sp-target"]
+    assert await found(p2, artist="sp-third") == ["x"]
+    assert await found(p1, artist="sp-third") == []
+    kept = {c["id"] for c in await vocab_api.list_concepts("artist", p1)}
+    assert {mine, third} <= kept and not {theirs, target} & kept, kept
+    print("  ok  renames and merges stay in their profile; crossing over is refused")
+
+
+async def own_tags(ids, p1, p2):
+    def general(facets):
+        return {f["value"]: f["count"] for f in facets["general"] if f["value"].startswith("sp-")}
+
+    await run_derives()
+    await make(p1, "tag", "sp-colour", "sp-red", "sp-green", search_only=False)
+    assert set(await run_derives()) == {p1}
+    mgr = state.entity_mgr
+    assert set(mgr.expand_synonyms(p1, "sp-red")) == {"sp-red", "sp-colour", "sp-green"}
+    assert mgr.expand_synonyms(p2, "sp-red") == ["sp-red"]
+    assert await found(p1, q="sp-green") == ["a", "b"]
+    assert await found(p2, q="sp-green") == ["x", "y", "z"]
+    assert await found(p2, q="sp-red") == []
+    assert general((await call(api.search_faceted, profile=p1))["facets"]) == {"sp-colour": 2}
+    assert general((await call(api.search_faceted, profile=p2))["facets"]) == {"sp-green": 3}
+    suggested = {p: {r["value"] for r in await call(vocab_api.vocabulary, profile=p)}
+                 for p in (p1, p2)}
+    assert "sp-colour" in suggested[p1] and "sp-green" not in suggested[p1]
+    assert "sp-green" in suggested[p2] and "sp-colour" not in suggested[p2]
+    print("  ok  synonyms, the general facet and suggestions follow the profile's own tags")
+
+    def unplaced(p):
+        return call(vocab_api.unplaced_terms, category="general", kind="tag", profile=p)
+    assert [t["tag"] for t in (await unplaced(p2))["tags"]] == ["sp-green"]
+    assert not any(t["tag"].startswith("sp-") for t in (await unplaced(p1))["tags"])
+    before = await jobs_api.overview(p1)
+    placed = await vocab_api.place_unplaced(category="general", kind="tag", profile=p2)
+    assert placed["placed"] == 1 and placed["works"] == 3, placed
+    assert set(await run_derives()) == {p2}
+    assert (await unplaced(p2))["total"] == 0
+    for kind, slug in (("character", "sp-hero"), ("artist", "sp-clash-artist")):
+        await make(p2, kind, slug, "sp-clash", search_only=False)
+    assert [c["term"] for c in await vocab_api.term_conflicts(p2)] == ["sp-clash"]
+    assert "sp-clash" not in {c["term"] for c in await vocab_api.term_conflicts(p1)}
+    after = await jobs_api.overview(p2)
+    assert (after["conflicts"], after["characters_without_series"], after["unplaced"],
+            after["untyped_works"]) == (1, 1, 0, 3), after
+    mine = await jobs_api.overview(p1)
+    assert {k: v for k, v in mine.items() if k != "jobs"} == {
+        k: v for k, v in before.items() if k != "jobs"}, (before, mine)
+    print("  ok  unplaced words, conflicts and the overview count one profile")
+
+    theirs = await api.stats(p2)
+    assert theirs["total_works"] == 3 and theirs["top_tags"] == {"sp-green": 3}, theirs
+    assert "sp-green" not in (await api.stats(p1))["top_tags"]
+    assert (await call(vocab_api.list_works, profile=p2))["total"] == 3
+    assert (await call(vocab_api.list_works, profile=p1, q="/sp-"))["total"] == 2
+
+    for tag in ("sp-red", "sp-green"):
+        await vocab_api.hide_tag(tag, p2)
+    assert await vocab_api.list_hidden_tags(p2) == [{"tag": "sp-green"}, {"tag": "sp-red"}]
+    assert not {"sp-red", "sp-green"} & {t["tag"] for t in await vocab_api.list_hidden_tags(p1)}
+    assert "sp-red" in (await vocab_api.get_visible_tags(path=f"/{C1}/a"))["general"]
+    assert (await vocab_api.get_visible_tags(path=f"/{C2}/x"))["general"] == {}
+    for p, tag, shown in ((p1, "sp-red", True), (p2, "sp-green", False)):
+        rows = {t["tag"]: t for t in await call(vocab_api.all_tags, limit=20000, profile=p)}
+        assert rows[tag]["visible"] is shown, rows[tag]
+        assert len({"sp-red", "sp-green"} & rows.keys()) == 1, rows
+        model = next(f for f in (await vocab_api.work_claims(ids["a" if shown else "x"]))["fields"]
+                     if f["field"] == "tag")["model"]
+        assert [(v["slug"], v["visible"]) for v in model] == [(tag, shown)], model
+    assert (await api.stats(p2))["top_tags"] == {}
+    print("  ok  stats, the work list and hidden tags are per profile")
+
+    for call_ in (vocab_api.list_concepts("artist", 99999), jobs_api.overview(99999),
+                  api.stats(99999), vocab_api.hide_tag("sp-red", 99999)):
+        await refused(call_, 404, "profile_not_found")
+    print("  ok  an unknown profile is refused")
 
 
 async def main():
@@ -150,6 +302,9 @@ async def main():
         out = await call(api.search_faceted, copies=True, near=0.99, profile=p2)
         assert names(out["results"]) == ["x"], out
         print("  ok  near-duplicate groups and their cache are per profile; a write recounts them")
+
+        await same_artist(ids, p1, p2)
+        await own_tags(ids, p1, p2)
         print("all search profile checks passed")
     finally:
         async with state.store.acquire() as conn:

@@ -55,12 +55,14 @@ class TagVocabulary(Protocol):
         """Map a term in any language onto a Danbooru tag, or None."""
         ...
 
-    def expand_synonyms(self, tag: str) -> list[str]:
-        """Return the tag plus any tags declared synonymous to it."""
+    def expand_synonyms(self, profile: int | None, tag: str) -> list[str]:
+        """Return the tag plus any tags the profile declared synonymous to it."""
         ...
 
-    def resolve_filter(self, term: str) -> tuple[str, str] | None:
-        """Map a term onto a (field, value) filter, or None if it is a tag."""
+    def resolve_filter(self, profile: int | None,
+                       term: str) -> tuple[str, str] | None:
+        """Map a term onto a (field, value) filter by the profile's concepts,
+        or None if it is a tag."""
         ...
 
 FILTER_KINDS = ("language", "rating", "color_mode", "work_type",
@@ -107,11 +109,12 @@ class SearchEngine:
         self._facet_version = None
         self._facet_cache: dict[tuple, dict] = {}
 
-    def _expand(self, tag: str) -> list[str]:
-        """Query tag plus its declared synonyms (just the tag if none)."""
+    def _expand(self, profile: int | None, tag: str) -> list[str]:
+        """Query tag plus the synonyms the profile declared (just the tag if
+        none)."""
         if self.vocabulary is None:
             return [tag]
-        return self.vocabulary.expand_synonyms(tag)
+        return self.vocabulary.expand_synonyms(profile, tag)
 
     def _resolve(self, terms: list[str]) -> list[str]:
         """Map query terms in any language onto Danbooru tag names."""
@@ -286,12 +289,11 @@ class SearchEngine:
         Returns:
             List of SearchResult sorted by number of matched tags.
         """
-        filters, content_tags = self._parse_query_terms(tags)
-        expanded = [self._expand(t) for t in content_tags]
-        rank_tags = [t for group in expanded for t in group]
-
         async with self.store.acquire() as conn:
-            _, collection, _ = await scope(conn, collection, profile)
+            profile, collection, _ = await scope(conn, collection, profile)
+        filters, content_tags = self._parse_query_terms(profile, tags)
+        expanded = [self._expand(profile, t) for t in content_tags]
+        rank_tags = [t for group in expanded for t in group]
         weights = await self._weights(rank_tags, collection)
 
         async with self.store.acquire() as conn:
@@ -372,22 +374,26 @@ class SearchEngine:
     _TAG_CATEGORIES = {"artist": ("artist",), "series": ("series", "copyright")}
 
     @staticmethod
-    async def _spellings(conn, kind: str, value: str) -> list[str]:
-        """The value and every spelling of the concepts it names, lowercased."""
+    async def _spellings(conn, profile: int | None, kind: str,
+                         value: str) -> list[str]:
+        """The value and every spelling of the profile's concepts it names,
+        lowercased."""
         rows = await conn.fetch(
             """WITH ids AS (
-                   SELECT id FROM concepts WHERE kind = $1 AND lower(slug) = lower($2)
+                   SELECT id FROM concepts
+                   WHERE profile_id = $3 AND kind = $1 AND lower(slug) = lower($2)
                    UNION
                    SELECT t.concept_id FROM term_map t
                    JOIN concepts c ON c.id = t.concept_id
-                   WHERE c.kind = $1 AND lower(t.term) = lower($2))
+                   WHERE c.profile_id = $3 AND c.kind = $1
+                     AND lower(t.term) = lower($2))
                SELECT lower(slug) AS name FROM concepts WHERE id IN (SELECT id FROM ids)
                UNION
                SELECT lower(term) FROM term_map WHERE concept_id IN (SELECT id FROM ids)""",
-            kind, value)
+            kind, value, profile)
         return sorted({value.lower(), *(r["name"] for r in rows)})
 
-    async def _text_conditions(self, conn, text, _bind) -> list[str]:
+    async def _text_conditions(self, conn, profile, text, _bind) -> list[str]:
         """WHERE fragments for the metadata text filters.
 
         An artist or series is one identity: the value matches a work whose
@@ -402,7 +408,7 @@ class SearchEngine:
             if field == "title":
                 out.append(f"w.title ~* {_bind(name_pattern(value))}")
                 continue
-            names = _bind(await self._spellings(conn, field, value))
+            names = _bind(await self._spellings(conn, profile, field, value))
             cats = _bind(list(self._TAG_CATEGORIES[field]))
             out.append(f"(lower(w.{field}) = ANY({names}::text[])"
                        f" OR EXISTS (SELECT 1 FROM effective_tags et"
@@ -461,7 +467,7 @@ class SearchEngine:
             {"results": [SearchResult], "total": int, "facets": {...}}
         """
         async with self.store.acquire() as conn:
-            _, collection, own = await scope(conn, collection, profile)
+            profile, collection, own = await scope(conn, collection, profile)
         tags = self._resolve([t for t in (tags or []) if t])
         exclude_tags = self._resolve([t for t in (exclude_tags or []) if t])
         category_tags = {k: [v for v in vs if v]
@@ -494,7 +500,7 @@ class SearchEngine:
         for field, values in enums.items():
             conditions.append(f"w.{field} = ANY({_bind(values)}::text[])")
 
-        expanded = [self._expand(t) for t in tags]
+        expanded = [self._expand(profile, t) for t in tags]
         if tags:
             if mode.upper() == "OR":
                 flat = [t for group in expanded for t in group]
@@ -511,7 +517,7 @@ class SearchEngine:
                     """)
 
         for category, values in category_tags.items():
-            widened = [t for v in values for t in self._expand(v)]
+            widened = [t for v in values for t in self._expand(profile, v)]
             conditions.append(f"""
                 EXISTS (SELECT 1 FROM effective_tags et
                         WHERE et.work_id = w.id
@@ -520,7 +526,7 @@ class SearchEngine:
             """)
 
         if exclude_tags:
-            excluded = [t for v in exclude_tags for t in self._expand(v)]
+            excluded = [t for v in exclude_tags for t in self._expand(profile, v)]
             conditions.append(f"""
                 NOT EXISTS (SELECT 1 FROM effective_tags et
                             WHERE et.work_id = w.id AND et.tag = ANY({_bind(excluded)}::text[]))
@@ -528,12 +534,13 @@ class SearchEngine:
 
         rank_tags = [t for group in expanded for t in group]
         for values in category_tags.values():
-            rank_tags.extend(t for v in values for t in self._expand(v))
+            rank_tags.extend(t for v in values for t in self._expand(profile, v))
 
         pending = asyncio.create_task(self._weights(rank_tags, collection))
         try:
             async with self.store.acquire() as conn:
-                conditions += await self._text_conditions(conn, text, _bind)
+                conditions += await self._text_conditions(
+                    conn, profile, text, _bind)
                 where = " AND ".join(conditions)
 
                 seen = await data_version(conn)
@@ -594,10 +601,12 @@ class SearchEngine:
                 return {}
             if seen != self._facet_version:
                 self._facet_version, self._facet_cache = seen, {}
-            key = (tuple(collection), tuple(sorted(r["id"] for r in found)))
+            key = (profile, tuple(collection),
+                   tuple(sorted(r["id"] for r in found)))
             if (hit := self._facet_cache.get(key)) is not None:
                 return hit
-            facets = await self._facets("w.id = ANY($1::int[])", [ids])
+            facets = await self._facets(
+                profile, "w.id = ANY($1::int[])", [ids])
             counts = Counter(r["collection"] for r in found)
             facets["collection"] = [
                 {"value": v, "count": n}
@@ -618,7 +627,8 @@ class SearchEngine:
     FACET_VALUES = 40
     FACET_CACHE = 16
 
-    async def _facets(self, where: str, params: list) -> dict:
+    async def _facets(self, profile: int | None, where: str,
+                      params: list) -> dict:
         """Value counts per dimension across the current result set.
 
         The three counts run at once, each on its own connection.
@@ -637,7 +647,8 @@ class SearchEngine:
 
         async def general():
             async with self.store.acquire() as conn:
-                return await self._general_facet(conn, where, params)
+                return await self._general_facet(
+                    conn, profile, where, params)
 
         columns, tags, general_rows = await asyncio.gather(
             fetch(
@@ -673,9 +684,10 @@ class SearchEngine:
         facets["general"] = general_rows
         return facets
 
-    async def _general_facet(self, conn, where: str, params: list) -> list[dict]:
-        """General tags, counted over the curated ones and bucketed by
-        concept. Every tag when nothing is curated.
+    async def _general_facet(self, conn, profile: int | None, where: str,
+                             params: list) -> list[dict]:
+        """General tags, counted over the ones the profile curated and
+        bucketed by concept. Every tag when it curated nothing.
 
         The tags a tagger is surest of are the ones every work carries,
         which are the ones nobody browses by.
@@ -683,7 +695,8 @@ class SearchEngine:
         vocab = await conn.fetch(
             """SELECT lower(t.term) AS term, c.slug
                FROM term_map t JOIN concepts c ON c.id = t.concept_id
-               WHERE c.kind = 'tag' AND NOT t.search_only""")
+               WHERE c.profile_id = $1 AND c.kind = 'tag'
+                 AND NOT t.search_only""", profile)
         if not vocab:
             rows = await conn.fetch(
                 f"""
@@ -716,7 +729,7 @@ class SearchEngine:
                 """, *params, terms, slugs)
         return [{"value": r["value"], "count": r["count"]} for r in rows]
 
-    async def _sim_filter_where(self, conn, text, enums, _bind):
+    async def _sim_filter_where(self, conn, profile, text, enums, _bind):
         """Build WHERE fragments from the same text/enum filters faceted uses."""
         conditions = []
         enums = {k: [v for v in vs if v]
@@ -725,7 +738,7 @@ class SearchEngine:
                 if v and v.strip() and k in self._TEXT_FIELDS}
         for field, values in enums.items():
             conditions.append(f"w.{field} = ANY({_bind(values)}::text[])")
-        conditions += await self._text_conditions(conn, text, _bind)
+        conditions += await self._text_conditions(conn, profile, text, _bind)
         return conditions
 
     async def search_similar(
@@ -773,7 +786,8 @@ class SearchEngine:
                 params.append(value)
                 return f"${len(params)}"
 
-            extra = await self._sim_filter_where(conn, text, enums, _bind)
+            extra = await self._sim_filter_where(
+                conn, profile, text, enums, _bind)
             extra_sql = (" AND " + " AND ".join(extra)) if extra else ""
 
             where = (f"w.collection = ANY($1::text[])"
@@ -850,10 +864,9 @@ class SearchEngine:
         Returns:
             {"results": [SearchResult], "total": int}
         """
-        filters, content_tags = self._parse_query_terms(tags)
-
         async with self.store.acquire() as conn:
             profile, collection, _ = await scope(conn, collection, profile)
+            filters, content_tags = self._parse_query_terms(profile, tags)
 
             emb = None
             version = await profiles.embedding_version(conn, profile)
@@ -886,11 +899,12 @@ class SearchEngine:
                     EXISTS (
                         SELECT 1 FROM effective_tags et
                         WHERE et.work_id = w.id
-                          AND et.tag = ANY({_bind(self._expand(tag))}::text[])
+                          AND et.tag = ANY({_bind(self._expand(profile, tag))}::text[])
                     )
                 """)
 
-            extra = await self._sim_filter_where(conn, text, enums, _bind)
+            extra = await self._sim_filter_where(
+                conn, profile, text, enums, _bind)
             conditions.extend(extra)
 
             where = " AND ".join(conditions)
@@ -952,6 +966,7 @@ class SearchEngine:
         query: str,
         top_k: int = 50,
         collection: str | None = LEAD,
+        profile: int | None = None,
     ) -> list[SearchResult]:
         """Parse a natural language query and execute it.
 
@@ -963,18 +978,21 @@ class SearchEngine:
         Args:
             query: Space-separated terms.
             collection: Which collection to search; `None` for all.
+            profile: Whose collections to search; None for the default.
 
         Returns:
             List of matching SearchResult.
         """
         terms = query.strip().split()
         return await self.search_tags(
-            terms, mode="AND", limit=top_k, collection=collection)
+            terms, mode="AND", limit=top_k, collection=collection,
+            profile=profile)
 
     def _parse_query_terms(
-        self, terms: list[str]
+        self, profile: int | None, terms: list[str]
     ) -> tuple[list[tuple[str, str]], list[str]]:
-        """Parse query terms into field filters and content tags.
+        """Parse query terms into field filters and content tags, by the
+        profile's vocabulary.
 
         Returns:
             (filters, content_tags) where filters are (field, value) pairs
@@ -988,7 +1006,7 @@ class SearchEngine:
             if not term_lower:
                 continue
 
-            field = (self.vocabulary.resolve_filter(term)
+            field = (self.vocabulary.resolve_filter(profile, term)
                      if self.vocabulary is not None else None)
             if field is not None:
                 filters.append(field)

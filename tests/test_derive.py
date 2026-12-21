@@ -69,6 +69,81 @@ async def snapshot(conn, ids):
         "SELECT * FROM work_search WHERE id = ANY($1::int[]) ORDER BY id")]
 
 
+async def move(conn, work_id, coll):
+    await conn.execute("UPDATE work_paths SET present = FALSE WHERE work_id = $1", work_id)
+    await identity.record_path(conn, work_id, f"/{coll}/moved", coll)
+    await derive.derive_works(conn, [work_id])
+
+
+async def rehome(conn, work, home, other):
+    """`work` leaves a collection of `other` for one of `home`, and returns."""
+    series = await terms.concept(conn, other, "series", "derive-test-mv-series")
+    char = await terms.concept(conn, other, "character", "derive-test-mv-char",
+                               display_zh="mv", note="kept", parent_id=series)
+    await terms.map_term(conn, "derive-test-mv-alias", char, search_only=True)
+    named = await terms.concept(conn, other, "artist", "derive-test-mv-artist")
+    known = await terms.concept(conn, home, "artist", "derive-test-mv-known")
+    await terms.map_term(conn, "Derive-Test-MV-Artist", known)
+    twice = await terms.concept(conn, other, "tag", "derive-test-mv-tag")
+    ours = await terms.concept(conn, home, "tag", "derive-test-mv-tag")
+    assert twice != ours
+    lang = await terms.concept(conn, other, "language", "derive-test-lang")
+    assert lang == await terms.concept(conn, home, "language", "derive-test-lang")
+    assert await terms.find_concept(conn, home, "character", "derive-test-mv-char") is None
+    assert [m["concept_id"] for m in await terms.lookup(
+        conn, other, "derive-test-mv-alias")] == [char]
+    assert await terms.lookup(conn, home, "derive-test-mv-alias") == []
+    try:
+        await terms.concept(conn, None, "artist", "derive-test-nobody")
+        raise AssertionError("an artist was kept under no profile")
+    except terms.TermError:
+        pass
+    print("  ok  a name is its own concept in each profile; the fixed choices are shared")
+
+    old = await terms.claim(conn, work, "character", char, negated=True)
+    await conn.execute("UPDATE work_claims SET created_at = '2020-01-01' WHERE id = $1", old)
+    await terms.claim(conn, work, "artist", named)
+    await terms.claim(conn, work, "language", lang)
+    await terms.claim(conn, work, "tag", twice)
+    kept = await terms.claim(conn, work, "tag", ours, negated=True)
+
+    claims = ("SELECT id, field, concept_id, negated, created_at FROM work_claims "
+              "WHERE work_id = $1 ORDER BY id")
+    before = {r["id"]: r for r in await conn.fetch(claims, work)}
+    await move(conn, work, COLL)
+    after = await conn.fetch(claims, work)
+    copy = await terms.find_concept(conn, home, "character", "derive-test-mv-char")
+    assert {r["field"]: r["concept_id"] for r in after} == {
+        "character": copy, "artist": known, "language": lang, "tag": ours}, after
+    assert [r["id"] for r in after if r["field"] == "tag"] == [kept]
+    for r in after:
+        assert (r["negated"], r["created_at"]) == (
+            before[r["id"]]["negated"], before[r["id"]]["created_at"]), r
+    row = await conn.fetchrow(
+        "SELECT c.profile_id, c.display_zh, c.note, p.profile_id AS parent_profile, "
+        "p.slug AS parent FROM concepts c JOIN concepts p ON p.id = c.parent_id "
+        "WHERE c.id = $1", copy)
+    assert tuple(row) == (home, "mv", "kept", home, "derive-test-mv-series"), row
+    assert [(m["concept_id"], m["search_only"]) for m in await terms.lookup(
+        conn, home, "derive-test-mv-alias")] == [(copy, True)]
+    await mat_matches(conn)
+    print("  ok  a moved work's claims find their concept by slug or term in the new "
+          "profile, or bring a copy with its terms and parent")
+
+    count = await conn.fetchval("SELECT count(*) FROM concepts")
+    await derive.derive_works(conn, [work])
+    await derive.refresh_derived(conn, other, work_ids=[work])
+    assert await conn.fetch(claims, work) == after
+    await move(conn, work, COLL2)
+    assert {r["field"]: r["concept_id"] for r in await conn.fetch(claims, work)} == {
+        "character": char, "artist": await terms.find_concept(
+            conn, other, "artist", "derive-test-mv-known"),
+        "language": lang, "tag": twice}
+    assert await conn.fetchval("SELECT count(*) FROM concepts") == count + 1
+    await mat_matches(conn)
+    print("  ok  deriving again changes no claim; moving back finds the concepts left there")
+
+
 async def main():
     await state.store.connect()
     mgr = EntityManager(state.store)
@@ -77,6 +152,7 @@ async def main():
             await clean(conn)
             await conn.execute("INSERT INTO collections (name, root, searchable, profile_id) "
                                "VALUES ($1, '/derive-test', FALSE, (SELECT min(id) FROM model_profiles WHERE maintained))", COLL)
+            home = await conn.fetchval("SELECT profile_id FROM collections WHERE name = $1", COLL)
             fake = await member(conn, "fake", ROLES)
             series = "SELECT series FROM work_search WHERE id = $1"
             current = "SELECT run_id FROM work_search WHERE id = $1"
@@ -135,12 +211,12 @@ async def main():
             assert ("general", "foo") in await tags(conn, b)
             print("  ok  a correction shows at once and leaves the model's numbers alone")
 
-            cid = await terms.concept(conn, "character", "derive-test-char")
+            cid = await terms.concept(conn, home, "character", "derive-test-char")
             await terms.map_term(conn, "foo", cid)
-            await derive.derive_works(conn, await derive.works_naming(conn, ["foo"]))
+            await derive.derive_works(conn, await derive.works_naming(conn, ["foo"], home))
             assert await conn.fetchval("SELECT count(*) FROM work_model_claims WHERE work_id = $1 "
                                        "AND field = 'character' AND concept_id = $2", b, cid) == 1
-            aid = await terms.concept(conn, "artist", "derive-test-artist")
+            aid = await terms.concept(conn, home, "artist", "derive-test-artist")
             await terms.map_term(conn, "foo", aid)
             await derive.derive_works(conn, [b])
             assert not await conn.fetchval("SELECT count(*) FROM work_model_claims "
@@ -166,8 +242,8 @@ async def main():
                 "AND field = 'character'", b)} == {cid, oid}
             print("  ok  a negated character leaves tags and claims; a person's joins the model's")
 
-            s1 = await terms.concept(conn, "series", "derive-test-series")
-            s2 = await terms.concept(conn, "series", "derive-test-series2")
+            s1 = await terms.concept(conn, home, "series", "derive-test-series")
+            s2 = await terms.concept(conn, home, "series", "derive-test-series2")
             for concept, parent, want in ((cid, s1, "derive-test-series"),
                                           (oid, s2, "derive-test-series2")):
                 await conn.execute("UPDATE concepts SET parent_id = $2 WHERE id = $1",
@@ -235,7 +311,7 @@ async def main():
             await derive.derive_works(conn, [d, e, f])
             rows = ("SELECT profile_id, id FROM derived.work_search "
                     "WHERE id = ANY($1::int[]) ORDER BY id")
-            default = await conn.fetchval("SELECT profile_id FROM collections WHERE name = $1", COLL)
+            default = home
             assert [tuple(r) for r in await conn.fetch(rows, [d, e, f])] == [
                 (default, d), (other, e), (other, f)]
             stored = "SELECT count(*) FROM derived.work_tags WHERE work_id = $1 AND tag = 'mid'"
@@ -267,9 +343,19 @@ async def main():
             await conn.execute("INSERT INTO derived.work_tags (profile_id, work_id, category, "
                                "tag, freq_ratio, avg_score) VALUES ($1, $2, 'general', "
                                "'derive-test-stray', 1, 1)", other, d)
-            assert d not in await derive.works_naming(conn, ["derive-test-stray"])
-            assert f in await derive.works_naming(conn, ["mid"])
-            print("  ok  works_naming reads each work's own profile")
+            assert d not in await derive.works_naming(conn, ["derive-test-stray"], other)
+            assert f in await derive.works_naming(conn, ["mid"], other)
+            assert d in await derive.works_naming(conn, ["mid"], home)
+            assert f not in await derive.works_naming(conn, ["mid"], home)
+            print("  ok  works_naming keeps to the works of the profile it is given")
+
+            theirs = await terms.concept(conn, other, "character", "derive-test-theirs")
+            await terms.map_term(conn, "foo", theirs)
+            await derive.derive_works(conn, [b])
+            assert [r["concept_id"] for r in await conn.fetch(
+                "SELECT concept_id FROM work_model_claims WHERE work_id = $1 "
+                "AND field = 'character'", b)] == [cid]
+            print("  ok  a model tag names only its own profile's concepts")
 
             jobs = await vocabulary_api._queue_derive(conn, [d, e, f])
             try:
@@ -281,6 +367,8 @@ async def main():
             finally:
                 await conn.execute("DELETE FROM scan_jobs WHERE id = ANY($1::bigint[])", jobs)
             print("  ok  a vocabulary change queues one job per profile with affected works")
+
+            await rehome(conn, f, home, other)
         print("all derive checks passed")
     finally:
         async with state.store.acquire() as conn:

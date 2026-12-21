@@ -31,6 +31,8 @@ async def clean(conn) -> None:
         "SELECT id FROM model_profiles WHERE name LIKE 'profile-test-%'")]
     await conn.execute("DELETE FROM scan_jobs WHERE model_profile_id = ANY($1::smallint[])", ids)
     await conn.execute("DELETE FROM collections WHERE name = $1", COLL)
+    for table in ("concepts", "hidden_tags"):
+        await conn.execute(f"DELETE FROM {table} WHERE profile_id = ANY($1::smallint[])", ids)
     await conn.execute("DELETE FROM model_profiles WHERE id = ANY($1::smallint[])", ids)
     await conn.execute("DELETE FROM works WHERE content_key = $1", KEY)
     await conn.execute(
@@ -192,6 +194,16 @@ async def main() -> None:
         assert held["jobs"] == 1, held
         async with state.store.acquire() as conn:
             await worker.request_cancel(conn, waiting)
+            await conn.execute("INSERT INTO concepts (profile_id, kind, slug) "
+                               "VALUES ($1, 'artist', 'profile-test-artist')", pid)
+            await conn.execute("INSERT INTO hidden_tags (profile_id, tag) VALUES "
+                               "($1, 'profile-test-1'), ($1, 'profile-test-2')", pid)
+        held = await refused(api.delete_model_profile(pid), 409, "profile_has_vocabulary")
+        assert (held["concepts"], held["hidden_tags"]) == (1, 2), held
+        async with state.store.acquire() as conn:
+            await conn.execute("DELETE FROM concepts WHERE profile_id = $1", pid)
+            await conn.execute("DELETE FROM hidden_tags WHERE profile_id = $1", pid)
+        print("  ok  concepts and hidden tags keep a profile")
         history = await count("SELECT COUNT(*) FROM scan_jobs WHERE model_profile_id = $1", pid)
         assert history >= 2, history
         assert (await api.delete_model_profile(pid))["removed"] is True

@@ -25,8 +25,8 @@ class EntityManager:
     def __init__(self, store):
         self._store = store
         self._term_to_tag: dict[str, str] = {}
-        self._synonyms: dict[str, list[str]] = {}
-        self._term_to_filter: dict[str, tuple[str, str]] = {}
+        self._synonyms: dict[int, dict[str, list[str]]] = {}
+        self._term_to_filter: dict[int | None, dict[str, tuple[str, str]]] = {}
         self._version: tuple | None = None
 
     async def init_schema(self) -> None:
@@ -102,30 +102,34 @@ class EntityManager:
         self._term_to_tag = index
 
     async def _load_term_map(self, conn) -> None:
-        """Cache the curated query vocabulary: synonyms and field filters."""
+        """Cache the curated query vocabulary, one set of synonyms and field
+        filters per profile; filters of shared concepts sit under None."""
         rows = await conn.fetch(
             """
-            SELECT t.term, c.id AS concept_id, c.kind, c.slug
+            SELECT t.term, c.id AS concept_id, c.profile_id, c.kind, c.slug
             FROM term_map t
             JOIN concepts c ON c.id = t.concept_id
             """)
 
-        by_concept: dict[int, list[str]] = {}
-        filters: dict[str, tuple[str, str]] = {}
+        by_concept: dict[tuple[int, int], list[str]] = {}
+        filters: dict[int | None, dict[str, tuple[str, str]]] = {}
         for r in rows:
             if r["kind"] in FILTER_KINDS:
-                filters[r["term"].strip().lower()] = (r["kind"], r["slug"])
+                filters.setdefault(r["profile_id"], {})[
+                    r["term"].strip().lower()] = (r["kind"], r["slug"])
             elif r["kind"] in ("tag", "character"):
-                members = by_concept.setdefault(r["concept_id"], [r["slug"]])
+                members = by_concept.setdefault(
+                    (r["profile_id"], r["concept_id"]), [r["slug"]])
                 if r["term"] not in members:
                     members.append(r["term"])
 
-        synonyms: dict[str, list[str]] = {}
-        for members in by_concept.values():
+        synonyms: dict[int, dict[str, list[str]]] = {}
+        for (profile, _), members in by_concept.items():
             if len(members) < 2:
                 continue
             for m in members:
-                synonyms[m] = [o for o in members if o != m]
+                synonyms.setdefault(profile, {})[m] = [
+                    o for o in members if o != m]
 
         self._synonyms = synonyms
         self._term_to_filter = filters
@@ -134,31 +138,40 @@ class EntityManager:
         """Map a query term in any language onto a Danbooru tag name."""
         return self._term_to_tag.get(term.strip().lower())
 
-    def expand_synonyms(self, tag: str) -> list[str]:
-        """Return `tag` together with any tags declared synonymous to it."""
-        extra = self._synonyms.get(tag)
+    def expand_synonyms(self, profile: int | None, tag: str) -> list[str]:
+        """Return `tag` together with any tags this profile declared
+        synonymous to it."""
+        extra = self._synonyms.get(profile, {}).get(tag)
         return [tag, *extra] if extra else [tag]
 
-    def resolve_filter(self, term: str) -> tuple[str, str] | None:
-        """Map a term onto a (field, value) filter, or None if it is a tag."""
-        return self._term_to_filter.get(term.strip().lower())
+    def resolve_filter(self, profile: int | None,
+                       term: str) -> tuple[str, str] | None:
+        """Map a term onto a (field, value) filter, by this profile's concepts
+        and then the shared ones, or None if it is a tag."""
+        key = term.strip().lower()
+        return (self._term_to_filter.get(profile, {}).get(key)
+                or self._term_to_filter.get(None, {}).get(key))
 
-    async def hide_tag(self, tag: str) -> None:
-        """Hide a tag from UI display."""
+    async def hide_tag(self, profile: int, tag: str) -> None:
+        """Hide a tag from UI display in one profile."""
         async with self._store.acquire() as conn:
             await conn.execute(
-                "INSERT INTO hidden_tags (tag) VALUES ($1) "
-                "ON CONFLICT (tag) DO NOTHING", tag)
+                "INSERT INTO hidden_tags (profile_id, tag) VALUES ($1, $2) "
+                "ON CONFLICT (profile_id, tag) DO NOTHING", profile, tag)
 
-    async def show_tag(self, tag: str) -> None:
-        """Un-hide a tag."""
+    async def show_tag(self, profile: int, tag: str) -> None:
+        """Un-hide a tag in one profile."""
         async with self._store.acquire() as conn:
-            await conn.execute("DELETE FROM hidden_tags WHERE tag = $1", tag)
+            await conn.execute(
+                "DELETE FROM hidden_tags WHERE profile_id = $1 AND tag = $2",
+                profile, tag)
 
-    async def list_hidden(self) -> list[dict]:
-        """List all hidden tags."""
+    async def list_hidden(self, profile: int) -> list[dict]:
+        """List the tags one profile hides."""
         async with self._store.acquire() as conn:
-            rows = await conn.fetch("SELECT tag FROM hidden_tags ORDER BY tag")
+            rows = await conn.fetch(
+                "SELECT tag FROM hidden_tags WHERE profile_id = $1 ORDER BY tag",
+                profile)
             return [{"tag": r["tag"]} for r in rows]
 
     async def add_work_override(
@@ -176,7 +189,8 @@ class EntityManager:
         `add` and `set_field` claim a value, `remove` claims it is not so.
         Both are one row per work, field and concept, so changing one's
         mind flips the row rather than adding another. Setting a
-        single-valued field drops the person's earlier values for it.
+        single-valued field drops the person's earlier values for it. The
+        value names a concept in the profile of the work's collection.
         """
         if action == "set_field":
             field, value, negated = field_name, field_value, False
@@ -195,7 +209,12 @@ class EntityManager:
                         "SELECT multi FROM claim_fields WHERE field = $1",
                         field) is None:
                     raise ValueError(f"{field!r} is not a claim field")
-                concept_id = await terms.resolve_concept(conn, field, value)
+                profile = await conn.fetchval(
+                    "SELECT c.profile_id FROM work_identity i "
+                    "JOIN collections c ON c.name = i.collection "
+                    "WHERE i.id = $1", work_id)
+                concept_id = await terms.resolve_concept(
+                    conn, profile, field, value)
                 return await record_claim(conn, work_id, field, concept_id,
                                           negated=negated)
 
@@ -237,8 +256,10 @@ class EntityManager:
                     override_id)
                 await derive.derive_works(conn, [work_id], tags=False)
 
-    async def resolve_name(self, name: str, kind: str | None = None) -> dict | None:
-        """What a name means, per the curated mappings."""
+    async def resolve_name(self, profile: int | None, name: str,
+                           kind: str | None = None) -> dict | None:
+        """What a name means, per the mappings of one profile and the shared
+        concepts."""
         async with self._store.acquire() as conn:
             row = await conn.fetchrow(
                 """
@@ -248,10 +269,11 @@ class EntityManager:
                 LEFT JOIN term_map t ON t.concept_id = c.id
                 WHERE (lower(t.term) = lower($1) OR lower(c.slug) = lower($1))
                   AND ($2::text IS NULL OR c.kind = $2)
+                  AND (c.profile_id = $3 OR c.profile_id IS NULL)
                 ORDER BY (lower(c.slug) = lower($1)) DESC
                 LIMIT 1
                 """,
-                name, kind)
+                name, kind, profile)
             return dict(row) if row else None
 
 

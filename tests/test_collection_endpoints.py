@@ -12,6 +12,7 @@ from polaris import state  # noqa: E402
 from polaris.catalog import api as catalog_api  # noqa: E402
 from polaris.derivation import derive  # noqa: E402
 from polaris.models import profiles  # noqa: E402
+from polaris.vocabulary import terms  # noqa: E402
 
 A, B, C = "endpoint-test-a", "endpoint-test-b", "endpoint-test-c"
 KEYS = ["collection-endpoint-test:1", "collection-endpoint-test:2",
@@ -20,6 +21,9 @@ KEYS = ["collection-endpoint-test:1", "collection-endpoint-test:2",
 
 async def clean(conn) -> None:
     await mat_matches(conn)
+    await conn.execute("DELETE FROM work_claims WHERE concept_id IN "
+                       "(SELECT id FROM concepts WHERE slug LIKE 'rebind-%')")
+    await conn.execute("DELETE FROM concepts WHERE slug LIKE 'rebind-%'")
     await conn.execute("DELETE FROM works WHERE content_key = ANY($1::text[])", KEYS)
     await conn.execute("DELETE FROM collections WHERE name = ANY($1::text[])", [A, B, C])
     await conn.execute("DELETE FROM scan_jobs")
@@ -166,6 +170,8 @@ async def rebind(one: str) -> None:
     was = (await named(A))["profile_id"]
     wid = await work(KEYS[0], "work_paths", Path(one) / "a work", A)
     async with state.store.acquire() as conn:
+        artist = await terms.concept(conn, was, "artist", "rebind-artist")
+        await terms.claim(conn, wid, "artist", artist)
         await derive.derive_works(conn, [wid])
         new = await conn.fetchval("INSERT INTO model_profiles (name, maintained) "
                                   "VALUES ('rebind-new', TRUE) RETURNING id")
@@ -204,6 +210,20 @@ async def rebind(one: str) -> None:
     assert await q(held, wid) == [new]
     print("  ok  rebinding queues a scan for missing scores and re-derives under both "
           "profiles; the old profile's rows go")
+
+    claimed = ("SELECT array_agg(ROW(cl.id, co.id, co.profile_id, co.slug)::text) "
+               "FROM work_claims cl JOIN concepts co ON co.id = cl.concept_id "
+               "WHERE cl.work_id = $1")
+    assert await q("SELECT co.profile_id FROM work_claims cl JOIN concepts co "
+                   "ON co.id = cl.concept_id WHERE cl.work_id = $1", wid) == new
+    assert await q("SELECT artist FROM work_search WHERE id = $1", wid) == "rebind-artist"
+    moved = await q(claimed, wid)
+    async with state.store.acquire() as conn:
+        await derive.derive_works(conn, [wid])
+        await mat_matches(conn)
+    assert await q(claimed, wid) == moved
+    assert await q("SELECT count(*) FROM concepts WHERE slug = 'rebind-artist'") == 2
+    print("  ok  a person's claims follow the work into the new profile, once")
 
     again = await catalog_api.edit_collection(A, catalog_api.CollectionEdit(profile=new))
     assert again["job_ids"] == [], again

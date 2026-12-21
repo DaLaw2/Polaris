@@ -106,10 +106,12 @@ CREATE TABLE IF NOT EXISTS derived.effective_tags (
     confidence REAL    NOT NULL,
     freq_ratio REAL    NOT NULL,
     avg_score  REAL    NOT NULL,
+    profile_id SMALLINT,
     PRIMARY KEY (work_id, category, tag)
 );
 CREATE INDEX IF NOT EXISTS idx_effective_tags_tag
-    ON derived.effective_tags (tag, work_id) INCLUDE (category, confidence);
+    ON derived.effective_tags (tag, work_id)
+    INCLUDE (category, confidence, profile_id);
 
 CREATE UNLOGGED TABLE IF NOT EXISTS derived.effective_tags_queue (
     xid     xid8    NOT NULL DEFAULT pg_current_xact_id(),
@@ -130,7 +132,7 @@ INSERT INTO data_version DEFAULT VALUES ON CONFLICT DO NOTHING;
 
 VIEWS_SQL = """
 CREATE OR REPLACE VIEW work_tags AS
-SELECT t.work_id, t.category, t.tag, t.freq_ratio, t.avg_score
+SELECT t.work_id, t.category, t.tag, t.freq_ratio, t.avg_score, t.profile_id
 FROM derived.work_tags t
 JOIN derived.work_search ws ON ws.profile_id = t.profile_id AND ws.id = t.work_id
 JOIN collections c ON c.name = ws.collection AND c.profile_id = ws.profile_id;
@@ -145,7 +147,7 @@ CREATE OR REPLACE VIEW work_search AS
 SELECT ws.id, ws.run_id, ws.folder_path, ws.folder_name, ws.collection,
        ws.title, ws.artist, ws.series, ws.language, ws.rating, ws.color_mode,
        ws.work_type, ws.total_images, ws.has_video, ws.duration_s,
-       ws.analyzed_at
+       ws.analyzed_at, ws.profile_id
 FROM derived.work_search ws
 JOIN collections c ON c.name = ws.collection AND c.profile_id = ws.profile_id;
 
@@ -185,7 +187,7 @@ CREATE OR REPLACE VIEW effective_tags AS
 SELECT m.work_id, m.category, m.tag, m.confidence, m.freq_ratio, m.avg_score,
        h.tag IS NULL AS visible
 FROM derived.effective_tags m
-LEFT JOIN hidden_tags h ON h.tag = m.tag;
+LEFT JOIN hidden_tags h ON h.profile_id = m.profile_id AND h.tag = m.tag;
 
 CREATE OR REPLACE VIEW work_identity AS
 SELECT w.id,
@@ -404,6 +406,78 @@ BEGIN
 END
 $fn$;
 
+CREATE OR REPLACE FUNCTION concept_in_profile(p_concept INTEGER,
+                                              p_profile SMALLINT)
+RETURNS INTEGER LANGUAGE plpgsql AS $fn$
+DECLARE src concepts%ROWTYPE; v_id INTEGER; v_parent INTEGER;
+BEGIN
+    SELECT * INTO src FROM concepts WHERE id = p_concept;
+    IF src.profile_id IS NULL OR src.profile_id = p_profile THEN
+        RETURN p_concept;
+    END IF;
+
+    SELECT c.id INTO v_id FROM concepts c
+    WHERE c.profile_id = p_profile AND c.kind = src.kind
+      AND (lower(c.slug) = lower(src.slug)
+           OR EXISTS (SELECT 1 FROM term_map t
+                      WHERE t.concept_id = c.id
+                        AND lower(t.term) = lower(src.slug)))
+    ORDER BY (c.slug = src.slug) DESC, (lower(c.slug) = lower(src.slug)) DESC,
+             c.id
+    LIMIT 1;
+    IF v_id IS NOT NULL THEN
+        RETURN v_id;
+    END IF;
+
+    INSERT INTO concepts (profile_id, kind, slug, display_zh, note)
+    VALUES (p_profile, src.kind, src.slug, src.display_zh, src.note)
+    ON CONFLICT (profile_id, kind, slug) DO NOTHING
+    RETURNING id INTO v_id;
+    IF v_id IS NULL THEN
+        SELECT c.id INTO STRICT v_id FROM concepts c
+        WHERE c.profile_id = p_profile AND c.kind = src.kind
+          AND c.slug = src.slug;
+        RETURN v_id;
+    END IF;
+
+    INSERT INTO term_map (term, search_only, concept_id)
+    SELECT t.term, t.search_only, v_id FROM term_map t
+    WHERE t.concept_id = p_concept ORDER BY t.id
+    ON CONFLICT DO NOTHING;
+
+    IF src.parent_id IS NOT NULL THEN
+        v_parent := concept_in_profile(src.parent_id, p_profile);
+        UPDATE concepts SET parent_id = v_parent WHERE id = v_id;
+    END IF;
+    RETURN v_id;
+END
+$fn$;
+
+CREATE OR REPLACE FUNCTION rehome_claims(p_ids INTEGER[])
+RETURNS VOID LANGUAGE plpgsql AS $fn$
+DECLARE r RECORD; v_to INTEGER;
+BEGIN
+    FOR r IN
+        SELECT cl.id, cl.work_id, cl.field, cl.concept_id, c.profile_id
+        FROM work_claims cl
+        JOIN concepts co ON co.id = cl.concept_id
+        JOIN work_identity i ON i.id = cl.work_id
+        JOIN collections c ON c.name = i.collection
+        WHERE cl.work_id = ANY(p_ids) AND co.profile_id <> c.profile_id
+        ORDER BY cl.created_at DESC, cl.id DESC
+    LOOP
+        v_to := concept_in_profile(r.concept_id, r.profile_id);
+        IF EXISTS (SELECT 1 FROM work_claims t
+                   WHERE t.work_id = r.work_id AND t.field = r.field
+                     AND t.concept_id = v_to) THEN
+            DELETE FROM work_claims WHERE id = r.id;
+        ELSE
+            UPDATE work_claims SET concept_id = v_to WHERE id = r.id;
+        END IF;
+    END LOOP;
+END
+$fn$;
+
 CREATE OR REPLACE FUNCTION derive_profile(p_profile SMALLINT, p_ids INTEGER[],
                                           p_tags BOOLEAN DEFAULT TRUE)
 RETURNS VOID LANGUAGE plpgsql AS $fn$
@@ -414,6 +488,7 @@ BEGIN
         RETURN;
     END IF;
     PERFORM 1 FROM works WHERE id = ANY(p_ids) ORDER BY id FOR NO KEY UPDATE;
+    PERFORM rehome_claims(p_ids);
 
     SELECT COALESCE(array_agg(i.id), '{}') INTO v_mine
     FROM work_identity i
@@ -579,6 +654,7 @@ BEGIN
         FROM tags t
         JOIN term_map tm ON lower(tm.term) = lower(t.tag) AND NOT tm.search_only
         JOIN concepts c ON c.id = tm.concept_id AND c.kind = t.category
+                       AND c.profile_id = p_profile
         JOIN claim_fields f ON f.field = c.kind AND f.model_mappable
         WHERE c.kind <> 'series'
     ),
@@ -588,6 +664,7 @@ BEGIN
         FROM tags t
         JOIN term_map tm ON lower(tm.term) = lower(t.tag) AND NOT tm.search_only
         JOIN concepts ch ON ch.id = tm.concept_id AND ch.kind = 'character'
+                        AND ch.profile_id = p_profile
         WHERE t.category = 'character'
         GROUP BY t.work_id, ch.id
         UNION ALL
@@ -624,6 +701,7 @@ BEGIN
     )
     SELECT p_profile, e.work_id, e.field, c.id
     FROM enums e JOIN concepts c ON c.kind = e.field AND c.slug = e.value
+                                AND c.profile_id IS NULL
     UNION ALL SELECT p_profile, work_id, field, concept_id FROM franchise
     UNION ALL SELECT p_profile, work_id, field, concept_id FROM named;
 
@@ -704,6 +782,7 @@ LANGUAGE plpgsql AS $fn$
 DECLARE p SMALLINT; ids INTEGER[];
 BEGIN
     PERFORM 1 FROM works WHERE id = ANY(p_ids) ORDER BY id FOR NO KEY UPDATE;
+    PERFORM rehome_claims(p_ids);
     FOR p, ids IN
         SELECT x.profile_id, array_agg(x.id ORDER BY x.id)
         FROM (SELECT c.profile_id, i.id
@@ -784,10 +863,19 @@ def _mark(table: str, ops: str = "INSERT OR UPDATE OR DELETE") -> str:
 
 
 COMPUTE_SQL = """
-CREATE OR REPLACE FUNCTION derived.compute_effective_tags(p_ids INTEGER[])
+DROP FUNCTION IF EXISTS derived.compute_effective_tags(INTEGER[]);
+CREATE FUNCTION derived.compute_effective_tags(p_ids INTEGER[])
 RETURNS TABLE(work_id INTEGER, category TEXT, tag TEXT, confidence REAL,
-              freq_ratio REAL, avg_score REAL)
+              freq_ratio REAL, avg_score REAL, profile_id SMALLINT)
 LANGUAGE sql STABLE AS $fn$
+WITH home AS MATERIALIZED (
+    SELECT i.id, c.profile_id
+    FROM work_identity i JOIN collections c ON c.name = i.collection
+    WHERE i.id = ANY(p_ids)
+)
+SELECT s.work_id, s.category, s.tag, s.confidence, s.freq_ratio, s.avg_score,
+       h.profile_id
+FROM (
 SELECT t.work_id, t.category, t.tag,
        (t.freq_ratio * t.avg_score)::real AS confidence,
        t.freq_ratio, t.avg_score
@@ -819,6 +907,8 @@ WHERE c.work_id = ANY(p_ids)
       WHERE t.work_id = c.work_id AND t.tag = co.slug
         AND t.category = CASE c.field WHEN 'tag' THEN 'general'
                                       ELSE c.field END)
+) s
+LEFT JOIN home h ON h.id = s.work_id
 $fn$;
 """
 
@@ -839,14 +929,15 @@ RETURNS VOID LANGUAGE sql SET enable_nestloop = on AS $fn$
                             AND f.category = e.category AND f.tag = e.tag)
     )
     INSERT INTO derived.effective_tags AS e
-        (work_id, category, tag, confidence, freq_ratio, avg_score)
-    SELECT work_id, category, tag, confidence, freq_ratio, avg_score FROM fresh
+        (work_id, category, tag, confidence, freq_ratio, avg_score, profile_id)
+    SELECT work_id, category, tag, confidence, freq_ratio, avg_score, profile_id
+    FROM fresh
     ON CONFLICT (work_id, category, tag) DO UPDATE
     SET confidence = EXCLUDED.confidence, freq_ratio = EXCLUDED.freq_ratio,
-        avg_score = EXCLUDED.avg_score
-    WHERE (e.confidence, e.freq_ratio, e.avg_score)
+        avg_score = EXCLUDED.avg_score, profile_id = EXCLUDED.profile_id
+    WHERE (e.confidence, e.freq_ratio, e.avg_score, e.profile_id)
           IS DISTINCT FROM (EXCLUDED.confidence, EXCLUDED.freq_ratio,
-                            EXCLUDED.avg_score);
+                            EXCLUDED.avg_score, EXCLUDED.profile_id);
 $fn$;
 
 CREATE OR REPLACE FUNCTION derived.flush_effective_tags() RETURNS VOID

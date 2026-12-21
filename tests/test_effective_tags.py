@@ -90,8 +90,9 @@ async def main():
             await conn.execute("DELETE FROM scan_workers WHERE id = 'et-worker'")
             print("  ok  a worker's heartbeat leaves the data version alone")
 
-            blue = await conn.fetchval("INSERT INTO concepts (kind, slug) "
-                                       "VALUES ('tag', 'et-cobalt') RETURNING id")
+            was = await conn.fetchval("SELECT profile_id FROM collections WHERE name = $1", COLL)
+            blue = await conn.fetchval("INSERT INTO concepts (profile_id, kind, slug) "
+                                       "VALUES ($1, 'tag', 'et-cobalt') RETURNING id", was)
             await moves(conn, "INSERT INTO term_map (term, concept_id) VALUES ('et-blue', $1)", blue)
             await moves(conn, "INSERT INTO work_claims (work_id, field, concept_id, negated) "
                               "VALUES ($1, 'tag', $2, TRUE)", b, blue)
@@ -100,8 +101,8 @@ async def main():
             assert ("general", "et-blue") in await tags(conn, b)
             await moves(conn, "UPDATE concepts SET slug = 'et-blue' WHERE id = $1", blue)
             assert await tags(conn, b) == {("general", "et-red")}
-            star = await conn.fetchval("INSERT INTO concepts (kind, slug) "
-                                       "VALUES ('tag', 'et-star') RETURNING id")
+            star = await conn.fetchval("INSERT INTO concepts (profile_id, kind, slug) "
+                                       "VALUES ($1, 'tag', 'et-star') RETURNING id", was)
             rows = ("SELECT tag, xmin::text FROM derived.effective_tags "
                     "WHERE work_id = $1 AND tag <> 'et-star' ORDER BY tag")
             kept = await conn.fetch(rows, a)
@@ -128,10 +129,17 @@ async def main():
 
             other = await conn.fetchval("INSERT INTO model_profiles (name, maintained) "
                                         "VALUES ('et-other', TRUE) RETURNING id")
-            was = await conn.fetchval("SELECT profile_id FROM collections WHERE name = $1", COLL)
+            stored = ("SELECT DISTINCT profile_id FROM derived.effective_tags "
+                      "WHERE work_id = $1")
+            await moves(conn, "INSERT INTO work_claims (work_id, field, concept_id) "
+                              "VALUES ($1, 'tag', $2)", a, star)
+            assert await conn.fetchval(stored, a) == was
             await moves(conn, "UPDATE collections SET profile_id = $2 WHERE name = $1", COLL, other)
-            assert await tags(conn, a) == set()
+            assert await tags(conn, a) == {("general", "et-sun")}
+            assert await conn.fetchval(stored, a) == other
             await moves(conn, "UPDATE collections SET profile_id = $2 WHERE name = $1", COLL, was)
+            await moves(conn, "DELETE FROM work_claims WHERE work_id = $1 AND concept_id = $2",
+                        a, star)
             assert await tags(conn, a) == {("general", "et-red"), ("character", "et-hero")}
             async with conn.transaction():
                 await conn.execute("UPDATE collections SET name = $2 WHERE name = $1", COLL, MOVED)
@@ -150,12 +158,17 @@ async def main():
                                     "WHERE work_id = $1 ORDER BY tag", a) == unmoved
             print("  ok  rebinding or renaming a collection follows; reordering rewrites nothing")
 
-            await moves(conn, "INSERT INTO hidden_tags (tag) VALUES ('et-red')")
+            hide = "INSERT INTO hidden_tags (profile_id, tag) VALUES ($1, 'et-red')"
+            await moves(conn, hide, other)
+            assert await conn.fetchval("SELECT bool_and(visible) FROM effective_tags "
+                                       "WHERE tag = 'et-red'")
+            await moves(conn, hide, was)
             assert not await conn.fetchval("SELECT bool_or(visible) FROM effective_tags "
                                            "WHERE tag = 'et-red'")
             assert await conn.fetch("SELECT xmin::text FROM derived.effective_tags "
                                     "WHERE work_id = $1 ORDER BY tag", a) == unmoved
-            print("  ok  hiding a tag changes visible without rewriting the table")
+            print("  ok  hiding a tag changes visible in its own profile only, without "
+                  "rewriting the table")
 
             first = await api.vocabulary(collection=COLL, profile=None)
             assert await api.vocabulary(collection=COLL, profile=None) is first

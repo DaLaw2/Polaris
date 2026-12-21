@@ -1,6 +1,6 @@
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
-import { api } from '../api'
+import { computed, inject, reactive, ref, watch } from 'vue'
+import { api, withProfile } from '../api'
 import ArmedButton from '../admin/ArmedButton.vue'
 import { explain } from '../admin/errors'
 import { n } from '../admin/format'
@@ -15,6 +15,8 @@ const props = defineProps({
 const emit = defineEmits(['open', 'close'])
 const toast = useToast()
 const poll = usePoll()
+const profile = inject('library').profile.value
+const conceptsUrl = withProfile('/api/concepts', profile)
 const changed = id => props.onChanged(id)
 
 const help = computed(() => (props.concept.kind === 'tag'
@@ -83,7 +85,7 @@ async function addTerm(g) {
     countWorks()
   } catch (e) { toast.bad(e) }
 }
-const mapTerm = (term, searchOnly) => api('/api/concepts', {
+const mapTerm = (term, searchOnly) => api(conceptsUrl, {
   method: 'POST',
   body: { kind: c.value.kind, slug: c.value.slug, terms: [term], search_only: searchOnly },
 })
@@ -104,7 +106,7 @@ async function drop(t) {
     changed()
     countWorks()
     toast.undo(`已刪除別名「${t.term}」`, async () => {
-      await api('/api/concepts', {
+      await api(conceptsUrl, {
         method: 'POST', body: { kind, slug, terms: [t.term], search_only: t.search_only },
       })
       changed()
@@ -115,7 +117,7 @@ async function drop(t) {
 
 const works = ref(null)
 async function countWorks() {
-  try { works.value = (await api(`/api/works?concept=${c.value.id}&limit=1`)).total } catch (e) { toast.bad(e) }
+  try { works.value = (await api(withProfile(`/api/works?concept=${c.value.id}&limit=1`, profile))).total } catch (e) { toast.bad(e) }
 }
 watch([() => c.value.id, () => poll.finished], countWorks, { immediate: true })
 

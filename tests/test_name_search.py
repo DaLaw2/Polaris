@@ -21,6 +21,7 @@ from polaris.vocabulary.service import EntityManager  # noqa: E402
 COLL = "nst-test"
 OTHER = "nst-other"
 TAG = {"test": "name-search"}
+HOME = "(SELECT min(id) FROM model_profiles WHERE maintained)"
 
 TITLES = {
     "k01": "Sensei Notes",
@@ -95,13 +96,13 @@ async def seed(conn):
     await conn.execute(
         "UPDATE derived.work_search SET title = 'Suihei Sen' WHERE folder_path = $1",
         f"/{OTHER}/o01")
-    cid = await conn.fetchval("INSERT INTO concepts (kind, slug) VALUES ('artist', 'nst-artist') "
+    cid = await conn.fetchval(f"INSERT INTO concepts (profile_id, kind, slug) VALUES ({HOME}, 'artist', 'nst-artist') "
                               "RETURNING id")
     await conn.execute("INSERT INTO term_map (term, concept_id) VALUES ('NstAlias', $1)", cid)
     await conn.execute(
         "INSERT INTO work_claims (work_id, field, concept_id) "
         "SELECT id, 'artist', $1 FROM work_search WHERE folder_path = $2", cid, f"/{COLL}/k06")
-    sid = await conn.fetchval("INSERT INTO concepts (kind, slug) VALUES ('series', 'nst_series') "
+    sid = await conn.fetchval(f"INSERT INTO concepts (profile_id, kind, slug) VALUES ({HOME}, 'series', 'nst_series') "
                               "RETURNING id")
     await conn.execute("INSERT INTO term_map (term, concept_id) VALUES ('Nst Series', $1)", sid)
     await conn.execute("UPDATE derived.work_search SET series = 'nst_series' "

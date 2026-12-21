@@ -77,22 +77,27 @@ async def refresh_derived(conn, profile: int | None = None, batch: int = 200,
     return len(ids)
 
 
-async def works_naming(conn, terms) -> list[int]:
-    """Works their own profile tagged with these strings, or a person
+async def works_naming(conn, terms, profile: int) -> list[int]:
+    """This profile's works it tagged with these strings, or a person
     claimed a concept spelled this way."""
     wanted = sorted({t.lower() for t in terms if t})
     if not wanted:
         return []
     rows = await conn.fetch(
         """
-        SELECT DISTINCT work_id FROM work_tags
-        WHERE lower(tag) = ANY($1::text[])
-        UNION
-        SELECT c.work_id FROM work_claims c
-        JOIN concepts co ON co.id = c.concept_id
-        WHERE lower(co.slug) = ANY($1::text[])
-           OR EXISTS (SELECT 1 FROM term_map tm
-                      WHERE tm.concept_id = co.id
-                        AND lower(tm.term) = ANY($1::text[]))
-        """, wanted)
+        SELECT n.work_id FROM (
+            SELECT work_id FROM work_tags
+            WHERE lower(tag) = ANY($1::text[])
+            UNION
+            SELECT c.work_id FROM work_claims c
+            JOIN concepts co ON co.id = c.concept_id
+            WHERE lower(co.slug) = ANY($1::text[])
+               OR EXISTS (SELECT 1 FROM term_map tm
+                          WHERE tm.concept_id = co.id
+                            AND lower(tm.term) = ANY($1::text[]))
+        ) n
+        JOIN work_identity i ON i.id = n.work_id
+        JOIN collections col ON col.name = i.collection
+        WHERE col.profile_id = $2
+        """, wanted, profile)
     return [r["work_id"] for r in rows]

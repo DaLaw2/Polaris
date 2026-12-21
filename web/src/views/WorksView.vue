@@ -1,7 +1,7 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, inject, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api } from '../api'
+import { api, withProfile } from '../api'
 import EmptyState from '../admin/EmptyState.vue'
 import { n } from '../admin/format'
 import { usePoll } from '../admin/poll'
@@ -23,6 +23,7 @@ const route = useRoute()
 const router = useRouter()
 const toast = useToast()
 const poll = usePoll()
+const profile = inject('library').profile.value
 
 const q = ref('')
 const items = ref([])
@@ -46,7 +47,7 @@ function url(f, limit, offset) {
   if (f) p.set('filter', f)
   if (concept.value) p.set('concept', concept.value)
   if (q.value.trim()) p.set('q', q.value.trim())
-  return `/api/works?${p}`
+  return withProfile(`/api/works?${p}`, profile)
 }
 
 let seq = 0
@@ -95,7 +96,7 @@ watch(concept, async id => {
   conceptName.value = ''
   if (!id) return
   try {
-    const all = (await Promise.all(LINKED.map(concepts))).flat()
+    const all = (await Promise.all(LINKED.map(k => concepts(k, profile)))).flat()
     const c = all.find(x => x.id === id)
     conceptName.value = c ? label(c) : `#${id}`
   } catch (e) { toast.bad(e) }
@@ -104,7 +105,7 @@ watch(concept, async id => {
 onMounted(async () => {
   load()
   try {
-    types.value = Object.fromEntries((await concepts('work_type')).map(c => [c.slug, label(c)]))
+    types.value = Object.fromEntries((await concepts('work_type', profile)).map(c => [c.slug, label(c)]))
   } catch (e) { toast.bad(e) }
 })
 

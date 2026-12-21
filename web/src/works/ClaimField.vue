@@ -8,6 +8,7 @@ import { ENUM, FIELD, concepts, forget, label } from './concepts'
 const props = defineProps({
   field: { type: Object, required: true },
   ops: { type: Object, required: true },
+  profile: { type: Number, default: null },
 })
 const toast = useToast()
 const SHOWN = 30
@@ -19,7 +20,7 @@ const isEnum = computed(() => ENUM.has(key.value))
 
 const options = ref([])
 async function loadOptions() {
-  try { options.value = await concepts(key.value) } catch (e) { toast.bad(e) }
+  try { options.value = await concepts(key.value, props.profile) } catch (e) { toast.bad(e) }
 }
 onMounted(loadOptions)
 
@@ -80,7 +81,7 @@ const create = () => run(async () => {
   await props.ops.post({ field: key.value, value: asking.value.value, create: true })
   asking.value = null
   draft.value = ''
-  forget(key.value)
+  forget(key.value, props.profile)
   await loadOptions()
 })
 

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, inject, ref, watch } from 'vue'
 import { api } from '../api'
 import EmptyState from '../admin/EmptyState.vue'
 import Reader from '../Reader.vue'
@@ -12,6 +12,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['close'])
 const toast = useToast()
+const { collections, profile } = inject('library')
 const watching = ref(false)
 const noCover = ref(false)
 const cover = path => `/api/cover?path=${encodeURIComponent(path)}&w=960`
@@ -23,6 +24,8 @@ async function openOnDesktop() {
 
 const work = ref(null)
 const missing = ref(false)
+const home = computed(() =>
+  collections.value.find(c => c.name === work.value?.collection)?.profile_id ?? profile.value)
 const ORDER = ['artist', 'character', 'series', 'tag', 'rating', 'color_mode', 'work_type', 'language']
 const rank = f => (ORDER.includes(f) ? ORDER.indexOf(f) : ORDER.length)
 const fields = computed(() => [...(work.value?.fields ?? [])]
@@ -70,7 +73,7 @@ const ops = {
           <button class="btn" @click="openOnDesktop">在桌面開啟</button>
         </div>
       </div>
-      <ClaimField v-for="f in fields" :key="f.field" :field="f" :ops="ops" />
+      <ClaimField v-for="f in fields" :key="f.field" :field="f" :ops="ops" :profile="home" />
     </div>
     <EmptyState v-else :title="missing ? '沒有資料' : '載入中'" />
     <Reader v-if="watching && work" :path="work.folder_path" :title="work.title" @close="watching = false" />

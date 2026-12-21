@@ -213,7 +213,7 @@ async def check_overview(conn, pid, a):
     await conn.execute("INSERT INTO collections (name, root, searchable, profile_id) "
                        "VALUES ($1, '/wt-empty', TRUE, (SELECT min(id) FROM model_profiles WHERE maintained))", EMPTY)
     for kind, slug in (("character", "wt-lone"), ("artist", "wt-clash-artist")):
-        await terms.map_term(conn, "wt-clash", await terms.concept(conn, kind, slug))
+        await terms.map_term(conn, "wt-clash", await terms.concept(conn, pid, kind, slug))
     job = await worker.enqueue_derive(conn, pid, [a])
     run = await ingest.begin_run(conn, TAG)
     await ingest.record_observation(conn, run, observed(
@@ -249,9 +249,9 @@ async def main():
             fake2 = await member(conn, "fake2", ["general"], yields=True)
             pid = await profiles.profile_for(conn)
             before = await coverage(pid)
-            series = await terms.concept(conn, "series", "wt-series")
+            series = await terms.concept(conn, pid, "series", "wt-series")
             await terms.map_term(conn, "wt-char", await terms.concept(
-                conn, "character", "wt-char", parent_id=series))
+                conn, pid, "character", "wt-char", parent_id=series))
             run = await ingest.begin_run(conn, TAG)
             a, b, e = [await ingest.record_observation(
                 conn, run, observed(key, scores, coll), {"fake": fake}) for key, scores, coll in (

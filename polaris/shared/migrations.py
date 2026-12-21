@@ -158,6 +158,115 @@ CREATE INDEX idx_effective_tags_tag
 ANALYZE derived.effective_tags;
 """,
     ),
+    Migration(
+        version="0005",
+        note="Concepts and hidden tags belong to one model profile, the "
+             "fixed choices to none. What exists goes to the first profile "
+             "with a collection; another profile gets its own copy of what "
+             "its works use.",
+        settled="SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'concepts' "
+                "AND column_name = 'profile_id')",
+        counts="""
+SELECT (SELECT count(*) FROM concepts
+        WHERE kind NOT IN ('rating', 'color_mode', 'work_type', 'language'))
+     + (SELECT count(*) FROM hidden_tags)
+     + (SELECT count(*) FROM effective_tags)
+""",
+        sql="""
+CREATE TEMP TABLE vocab_home ON COMMIT DROP AS
+SELECT COALESCE((SELECT min(profile_id) FROM collections),
+                (SELECT min(id) FROM model_profiles WHERE maintained)) AS id;
+CREATE TEMP TABLE vocab_moved ON COMMIT DROP AS
+SELECT i.id AS work_id, c.profile_id
+FROM work_identity i
+JOIN collections c ON c.name = i.collection
+WHERE c.profile_id <> (SELECT id FROM vocab_home);
+
+ALTER TABLE concepts
+    ADD COLUMN profile_id SMALLINT CONSTRAINT concepts_profile_id_fkey
+        REFERENCES model_profiles(id),
+    DROP CONSTRAINT concepts_parent_id_fkey,
+    DROP CONSTRAINT concepts_kind_slug_key;
+UPDATE concepts SET profile_id = (SELECT id FROM vocab_home)
+WHERE kind NOT IN ('rating', 'color_mode', 'work_type', 'language');
+ALTER TABLE concepts
+    ADD CONSTRAINT concepts_profile_kind_check
+        CHECK ((kind IN ('rating', 'color_mode', 'work_type', 'language'))
+               = (profile_id IS NULL)),
+    ADD CONSTRAINT concepts_profile_kind_slug_key
+        UNIQUE NULLS NOT DISTINCT (profile_id, kind, slug),
+    ADD CONSTRAINT concepts_profile_id_key UNIQUE (profile_id, id);
+ALTER TABLE concepts
+    ADD CONSTRAINT concepts_parent_fkey FOREIGN KEY (profile_id, parent_id)
+        REFERENCES concepts (profile_id, id) ON DELETE RESTRICT;
+
+CREATE TEMP TABLE vocab_copy ON COMMIT DROP AS
+WITH RECURSIVE need(profile_id, old_id) AS (
+    (SELECT w.profile_id, cl.concept_id
+     FROM work_claims cl
+     JOIN vocab_moved w ON w.work_id = cl.work_id
+     JOIN concepts c ON c.id = cl.concept_id AND c.profile_id IS NOT NULL
+     UNION
+     SELECT w.profile_id, m.concept_id
+     FROM derived.work_model_claims m
+     JOIN vocab_moved w ON w.work_id = m.work_id
+                       AND w.profile_id = m.profile_id
+     JOIN concepts c ON c.id = m.concept_id AND c.profile_id IS NOT NULL)
+    UNION
+    SELECT n.profile_id, c.parent_id
+    FROM need n JOIN concepts c ON c.id = n.old_id
+    WHERE c.parent_id IS NOT NULL
+)
+SELECT profile_id, old_id,
+       nextval(pg_get_serial_sequence('concepts', 'id'))::integer AS new_id
+FROM need;
+
+INSERT INTO concepts
+    (id, profile_id, kind, slug, display_zh, note, parent_id)
+SELECT n.new_id, n.profile_id, c.kind, c.slug, c.display_zh, c.note, p.new_id
+FROM vocab_copy n
+JOIN concepts c ON c.id = n.old_id
+LEFT JOIN vocab_copy p ON p.profile_id = n.profile_id
+                      AND p.old_id = c.parent_id;
+INSERT INTO term_map (term, search_only, concept_id)
+SELECT t.term, t.search_only, n.new_id
+FROM vocab_copy n JOIN term_map t ON t.concept_id = n.old_id
+ORDER BY n.new_id, t.id;
+UPDATE work_claims cl SET concept_id = n.new_id
+FROM vocab_moved w JOIN vocab_copy n ON n.profile_id = w.profile_id
+WHERE cl.work_id = w.work_id AND cl.concept_id = n.old_id;
+UPDATE derived.work_model_claims m SET concept_id = n.new_id
+FROM vocab_moved w JOIN vocab_copy n ON n.profile_id = w.profile_id
+WHERE m.work_id = w.work_id AND m.profile_id = w.profile_id
+  AND m.concept_id = n.old_id;
+
+ALTER TABLE hidden_tags
+    ADD COLUMN profile_id SMALLINT CONSTRAINT hidden_tags_profile_id_fkey
+        REFERENCES model_profiles(id),
+    DROP CONSTRAINT hidden_tags_pkey;
+UPDATE hidden_tags SET profile_id = (SELECT id FROM vocab_home);
+ALTER TABLE hidden_tags ADD PRIMARY KEY (profile_id, tag);
+
+DO $do$
+BEGIN
+    EXECUTE format('ALTER TABLE derived.effective_tags '
+                   'ADD COLUMN profile_id SMALLINT DEFAULT %L',
+                   (SELECT id FROM vocab_home));
+END
+$do$;
+ALTER TABLE derived.effective_tags ALTER COLUMN profile_id DROP DEFAULT;
+UPDATE derived.effective_tags e SET profile_id = c.profile_id
+FROM work_identity i LEFT JOIN collections c ON c.name = i.collection
+WHERE i.id = e.work_id
+  AND c.profile_id IS DISTINCT FROM (SELECT id FROM vocab_home);
+DROP INDEX derived.idx_effective_tags_tag;
+CREATE INDEX idx_effective_tags_tag
+    ON derived.effective_tags (tag, work_id)
+    INCLUDE (category, confidence, profile_id);
+ANALYZE derived.effective_tags;
+""",
+    ),
 )
 
 

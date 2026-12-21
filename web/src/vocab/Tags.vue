@@ -1,6 +1,6 @@
 <script setup>
-import { computed, nextTick, onMounted, ref } from 'vue'
-import { api } from '../api'
+import { computed, inject, nextTick, onMounted, ref } from 'vue'
+import { api, withProfile } from '../api'
 import EmptyState from '../admin/EmptyState.vue'
 import Switch from '../admin/Switch.vue'
 import { n } from '../admin/format'
@@ -9,6 +9,7 @@ import { useToast } from '../admin/toast'
 const CAT = { general: '一般', character: '角色', copyright: '系列', artist: '作者', rating: '分級', meta: '其他' }
 
 const toast = useToast()
+const profile = inject('library').profile.value
 const tags = ref([])
 const loading = ref(true)
 const view = ref('all')
@@ -31,13 +32,13 @@ const shown = computed(() => {
 })
 
 async function load() {
-  try { tags.value = await api('/api/tags/all?limit=20000') } catch (e) { toast.bad(e) }
+  try { tags.value = await api(withProfile('/api/tags/all?limit=20000', profile)) } catch (e) { toast.bad(e) }
   loading.value = false
 }
 onMounted(load)
 
 async function setVisible(t, on) {
-  const flip = v => api(`/api/tags/${v ? 'show' : 'hide'}?tag=${encodeURIComponent(t.tag)}`, { method: 'POST' })
+  const flip = v => api(withProfile(`/api/tags/${v ? 'show' : 'hide'}?tag=${encodeURIComponent(t.tag)}`, profile), { method: 'POST' })
   t.visible = on
   try {
     await flip(on)

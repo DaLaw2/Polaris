@@ -5,7 +5,7 @@ const KEY = Symbol('poll')
 const BUSY_MS = 3000
 const IDLE_MS = 15000
 
-export function providePoll({ gpu = () => false, onFinish = () => {} } = {}) {
+export function providePoll({ overview, gpu = () => false, onFinish = () => {} }) {
   let timer = null
   let inflight = null
   let again = null
@@ -29,7 +29,7 @@ export function providePoll({ gpu = () => false, onFinish = () => {} } = {}) {
 
   async function read() {
     try {
-      const [o, w] = await Promise.all([api('/api/overview'), api('/api/scan/worker')])
+      const [o, w] = await Promise.all([overview(), api('/api/scan/worker')])
       state.overview = o
       state.worker = w
       state.reachable = true

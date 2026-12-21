@@ -1,7 +1,7 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, inject, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api } from '../api'
+import { api, withProfile } from '../api'
 import ArmedButton from '../admin/ArmedButton.vue'
 import EmptyState from '../admin/EmptyState.vue'
 import { n } from '../admin/format'
@@ -17,6 +17,8 @@ const KINDS = [
 ]
 
 const poll = usePoll()
+const profile = inject('library').profile.value
+const conceptsUrl = withProfile('/api/concepts', profile)
 const toast = useToast()
 const route = useRoute()
 const router = useRouter()
@@ -69,8 +71,8 @@ const shownClashes = computed(() =>
 async function loadSide(fresh = () => true) {
   const k = kind.value
   const [u, cf] = await Promise.all([
-    api(`/api/vocabulary/unplaced?category=${here.value.cat}&kind=${kind.value}&limit=2000`),
-    api('/api/terms/conflicts'),
+    api(withProfile(`/api/vocabulary/unplaced?category=${here.value.cat}&kind=${kind.value}&limit=2000`, profile)),
+    api(withProfile('/api/terms/conflicts', profile)),
   ])
   if (k !== kind.value || !fresh()) return false
   unplaced.value = u
@@ -93,7 +95,7 @@ async function reload() {
   const mine = ++seq
   try {
     const [all] = await Promise.all([
-      Promise.all(KINDS.map(k => api(`/api/concepts?kind=${k.key}`))),
+      Promise.all(KINDS.map(k => api(withProfile(`/api/concepts?kind=${k.key}`, profile)))),
       loadSide(() => mine === seq),
     ])
     if (mine !== seq) return
@@ -129,7 +131,7 @@ function openConflict(c) {
 
 async function place(t) {
   try {
-    const r = await api('/api/concepts', {
+    const r = await api(conceptsUrl, {
       method: 'POST',
       body: { kind: kind.value, slug: t.tag, display_zh: t.zh || null, terms: [t.tag], search_only: false },
     })
@@ -141,7 +143,7 @@ async function place(t) {
 
 async function placeAll() {
   try {
-    const r = await api(`/api/vocabulary/place?category=${here.value.cat}&kind=${kind.value}`, { method: 'POST' })
+    const r = await api(withProfile(`/api/vocabulary/place?category=${here.value.cat}&kind=${kind.value}`, profile), { method: 'POST' })
     const jobs = r.jobs.length ? `，重新計算 ${r.jobs.map(j => `#${j}`).join('、')} 已排入` : ''
     toast.ok(`已收錄 ${n(r.placed)} 個${jobs}`, { timeout: 8000 })
     await reload()
@@ -165,7 +167,7 @@ async function create() {
     return toast.show(`已有「${had.slug}」`)
   }
   try {
-    const r = await api('/api/concepts', { method: 'POST', body: { kind: kind.value, slug } })
+    const r = await api(conceptsUrl, { method: 'POST', body: { kind: kind.value, slug } })
     adding.value = null
     await reload()
     view.value = 'all'

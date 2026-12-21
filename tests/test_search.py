@@ -122,7 +122,8 @@ async def main():
         paged = await call(api.search_faceted, collection=COLL, offset=1)
         assert paged["facets"] is out["facets"] and names(paged["results"]) == names(out["results"])[1:]
         async with state.store.acquire() as conn:
-            await conn.execute("INSERT INTO hidden_tags (tag) VALUES ('st-red')")
+            await conn.execute("INSERT INTO hidden_tags (profile_id, tag) SELECT profile_id, "
+                               "'st-red' FROM collections WHERE name = $1", COLL)
         after = await call(api.search_faceted, collection=COLL)
         assert {f["value"] for f in after["facets"]["general"]} == {"st-blue"}, after["facets"]
         async with state.store.acquire() as conn:

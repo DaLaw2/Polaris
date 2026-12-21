@@ -133,6 +133,7 @@ async def main():
             await conn.execute("INSERT INTO collections (name, root, searchable, profile_id) "
                                "VALUES ($1, '/vt-test', FALSE, (SELECT min(id) FROM model_profiles WHERE maintained))", COLL)
             await member(conn, "fake", ("general", "character", "copyright"))
+            pid = await profiles.profile_for(conn)
             run = await ingest.begin_run(conn, TAG)
             a = await ingest.record_observation(conn, run, observed("a", [
                 RawScore("character", "vt-char-a", 0.9), RawScore("general", "vt-dup", 0.9),
@@ -176,8 +177,8 @@ async def main():
         async with state.store.acquire() as conn:
             char_a = await cid(conn, "character", "vt-char-a")
             char_b = await cid(conn, "character", "vt-char-b")
-            s1 = await terms.concept(conn, "series", "vt-series-1", note="kept")
-            s2 = await terms.concept(conn, "series", "vt-series-2")
+            s1 = await terms.concept(conn, pid, "series", "vt-series-1", note="kept")
+            s2 = await terms.concept(conn, pid, "series", "vt-series-2")
             rating = await cid(conn, "rating", "general")
         out = await api.edit_concept(char_a, api.ConceptEdit(parent_id=s1))
         assert out["works"] == 1 and out["jobs"], out
@@ -223,13 +224,13 @@ async def main():
                 "SELECT work_id FROM work_claims WHERE concept_id = $1", char_a)) == sorted([a, b])
             assert await series(conn, b) == "vt-series-one"
             assert "vt-char-a" in await characters(conn, b)
-            s3 = await terms.concept(conn, "series", "vt-series-3")
+            s3 = await terms.concept(conn, pid, "series", "vt-series-3")
         print("  ok  a merge moves terms and claims, the target wins a clash, and works re-derive")
 
         await api.merge_concept(s1, api.MergeRequest(into=s3))
         await run_derives()
         async with state.store.acquire() as conn:
-            assert await terms.resolve_concept(conn, "series", "vt-series-one") == s3
+            assert await terms.resolve_concept(conn, pid, "series", "vt-series-one") == s3
             assert [await conn.fetchval("SELECT parent_id FROM concepts WHERE id = $1", c)
                     for c in (char_a, s2)] == [s3, s3]
             assert await series(conn, a) == "vt-series-3"
@@ -247,8 +248,8 @@ async def main():
         async with state.store.acquire() as conn:
             assert await conn.fetchval("SELECT 1 FROM term_map WHERE term = 'vt-dup'") is None
             assert "vt-dup" not in await characters(conn, a)
-            lone = await terms.concept(conn, "character", "vt-lone")
-            other = await terms.concept(conn, "artist", "vt-clash-artist")
+            lone = await terms.concept(conn, pid, "character", "vt-lone")
+            other = await terms.concept(conn, pid, "artist", "vt-clash-artist")
             for concept in (lone, other):
                 await terms.map_term(conn, "vt-clash", concept)
         await refused(api.delete_concept(dup), 404, "concept_not_found")

@@ -4,6 +4,9 @@ function reason(detail) {
   return detail
 }
 
+export const withProfile = (path, id) =>
+  (id ? `${path}${path.includes('?') ? '&' : '?'}profile=${encodeURIComponent(id)}` : path)
+
 export async function api(path, { method = 'GET', body } = {}) {
   const r = await fetch(path, {
     method,

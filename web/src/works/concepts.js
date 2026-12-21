@@ -1,17 +1,20 @@
-import { api } from '../api'
+import { api, withProfile } from '../api'
 
 const cache = new Map()
 
-export function concepts(kind) {
-  if (!cache.has(kind)) {
-    const p = api(`/api/concepts?kind=${kind}`)
-    p.catch(() => cache.delete(kind))
-    cache.set(kind, p)
+const url = (kind, profile) => withProfile(`/api/concepts?kind=${kind}`, profile)
+
+export function concepts(kind, profile) {
+  const key = url(kind, profile)
+  if (!cache.has(key)) {
+    const p = api(key)
+    p.catch(() => cache.delete(key))
+    cache.set(key, p)
   }
-  return cache.get(kind)
+  return cache.get(key)
 }
 
-export const forget = kind => (kind ? cache.delete(kind) : cache.clear())
+export const forget = (kind, profile) => (kind ? cache.delete(url(kind, profile)) : cache.clear())
 
 export const FIELD = {
   artist: '作者', character: '角色', series: '系列', tag: '標籤',

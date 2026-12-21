@@ -17,6 +17,7 @@ from polaris.vocabulary.service import EntityManager  # noqa: E402
 
 COLL = "vs-test"
 TAG = {"test": "vocabulary-suggest"}
+HOME = "(SELECT min(id) FROM model_profiles WHERE maintained)"
 
 WORKS = {
     "a": [("general", "vs_long_hair"), ("artist", "VS-ARTIST"), ("character", "vs_char"),
@@ -59,17 +60,17 @@ async def seed(conn):
             "UPDATE derived.work_search SET artist = $2, series = $3, language = $4, "
             "rating = $5, color_mode = $6, work_type = $7 WHERE folder_path = $1",
             f"/{COLL}/{key}", artist, series, language, rating, color, wtype)
-    artist = await conn.fetchval("INSERT INTO concepts (kind, slug, display_zh) "
-                                 "VALUES ('artist', 'vs-artist', '測試作者') RETURNING id")
+    artist = await conn.fetchval("INSERT INTO concepts (profile_id, kind, slug, display_zh) "
+                                 f"VALUES ({HOME}, 'artist', 'vs-artist', '測試作者') RETURNING id")
     await conn.execute("INSERT INTO term_map (term, concept_id) VALUES ('VsAlias', $1)", artist)
-    hair = await conn.fetchval("INSERT INTO concepts (kind, slug, display_zh) "
-                               "VALUES ('tag', 'vs-hair', '測試長髮') RETURNING id")
+    hair = await conn.fetchval("INSERT INTO concepts (profile_id, kind, slug, display_zh) "
+                               f"VALUES ({HOME}, 'tag', 'vs-hair', '測試長髮') RETURNING id")
     for term in ("vs_long_hair", "vs_longhair"):
         await conn.execute("INSERT INTO term_map (term, concept_id, search_only) "
                            "VALUES ($1, $2, FALSE)", term, hair)
     await conn.execute("INSERT INTO tag_translations (tag, display_zh) VALUES "
                        "('vs_char', '測試角色'), ('vs-plain', '平常')")
-    await conn.execute("INSERT INTO hidden_tags (tag) VALUES ('vs_hidden')")
+    await conn.execute(f"INSERT INTO hidden_tags (profile_id, tag) VALUES ({HOME}, 'vs_hidden')")
     await state.entity_mgr.refresh_cache()
 
 
@@ -132,7 +133,7 @@ async def main():
 
         assert await api.vocabulary(collection=COLL, profile=None) == rows
         async with state.store.acquire() as conn:
-            await conn.execute("INSERT INTO hidden_tags (tag) VALUES ('vs-plain')")
+            await conn.execute(f"INSERT INTO hidden_tags (profile_id, tag) VALUES ({HOME}, 'vs-plain')")
         again = await api.vocabulary(collection=COLL, profile=None)
         assert not any(r["value"] == "vs-plain" for r in again)
         print("  ok  a repeat call is served again; a write shows on the next call")

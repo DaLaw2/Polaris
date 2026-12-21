@@ -9,9 +9,9 @@ import TagSearchBox from '../search/TagSearchBox.vue'
 import FacetPanel from '../search/FacetPanel.vue'
 import WorkCard from '../search/WorkCard.vue'
 import DupList from '../search/DupList.vue'
-import { api } from '../api'
+import { api, withProfile } from '../api'
 import '../search/search.css'
-import { SECTIONS, VERDICT_LABEL, enums, VALUE_LABELS, NAMES, tagTranslations, enumLabel, loadEnums, resetLabels, tr, formatBytes } from '../search/labels'
+import { SECTIONS, VERDICT_LABEL, enums, VALUE_LABELS, NAMES, tagTranslations, enumLabel, loadEnums, loadNames, resetLabels, tr, formatBytes } from '../search/labels'
 import { useSearchUrl, readNear, same } from '../search/useSearchUrl'
 
 const route = useRoute()
@@ -73,10 +73,16 @@ const { f, buildParams, toQuery, fromQuery, workHref, readHref, similarHref, fil
 
 const links = { workHref, readHref, similarHref, filterHref }
 
-async function loadVocabulary() {
-  const q = f.profile ? `?profile=${encodeURIComponent(f.profile)}` : ''
-  vocabulary.value = await (await fetch(`/api/vocabulary${q}`)).json()
+async function loadInto(target, path) {
+  const profile = f.profile
+  const data = await (await fetch(withProfile(path, profile))).json()
+  if (profile === f.profile) target.value = data
 }
+const loadVocabulary = () => Promise.all([
+  loadInto(vocabulary, '/api/vocabulary'),
+  loadInto(stats, '/api/stats'),
+  loadNames(f.profile),
+])
 
 function selectProfile(id) {
   f.profile = String(id)
@@ -531,12 +537,10 @@ onMounted(async () => {
   const entry = { ...route.query }
   fromQuery(entry)
   try {
-    const [s, t] = await Promise.all([
-      fetch('/api/stats'),
+    const [t] = await Promise.all([
       fetch('/api/translations'),
       loadVocabulary(),
     ])
-    stats.value = await s.json()
     tagTranslations.value = await t.json()
   } catch (e) {
     console.error('Failed to load metadata:', e)

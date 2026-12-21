@@ -56,8 +56,8 @@ async def upgrade_0003(conn) -> None:
                                       "RETURNING id", k) for k in ("mig-test:1", "mig-test:2")]
         await conn.execute("INSERT INTO work_paths (work_id, path, collection) "
                            "VALUES ($1, '/mig-test/1', 'mig-test')", w1)
-        cid = await conn.fetchval("INSERT INTO concepts (kind, slug) "
-                                  "VALUES ('character', 'mig-test') RETURNING id")
+        cid = await conn.fetchval("INSERT INTO concepts (profile_id, kind, slug) "
+                                  "VALUES ($1, 'character', 'mig-test') RETURNING id", a)
         for pid, wid, coll, tag in ((a, w1, "mig-test", "keep"), (b, w1, "mig-test", "drop"),
                                     (a, w2, None, "gone")):
             await conn.execute("INSERT INTO derived.work_search (profile_id, id, collection) "
@@ -123,7 +123,7 @@ DELETE FROM schema_migrations WHERE version = '0004';
 async def upgrade_0004(conn) -> None:
     """A database from before 0004 with tags is refused on boot; --apply
     fills the table from the view it replaces. Rolled back."""
-    m4 = next(m for m in migrations.MIGRATIONS if m.version == "0004")
+    m4, m5 = (m for m in migrations.MIGRATIONS if m.version in ("0004", "0005"))
     tr = conn.transaction()
     await tr.start()
     try:
@@ -136,16 +136,18 @@ async def upgrade_0004(conn) -> None:
                            "VALUES ($1, $2, 'mig4-test')", pid, w)
         await conn.execute("INSERT INTO derived.work_tags "
                            "VALUES ($1, $2, 'general', 'mig4-tag', 1, 0.5)", pid, w)
+        await conn.execute(BEFORE_0005)
         await conn.execute(BEFORE_0004)
         n = await conn.fetchval("SELECT count(*) FROM effective_tags")
-        assert n >= 1 and {m.version: c for m, c in (
-            await migrations.plan(conn)).blocked} == {"0004": n}
+        blocked = {m.version: c for m, c in (await migrations.plan(conn)).blocked}
+        assert n >= 1 and set(blocked) == {"0004", "0005"} and blocked["0004"] == n, blocked
         try:
             await migrations.check(conn)
             raise AssertionError("0004 with rows at stake was let through")
         except migrations.Behind:
             pass
         await migrations.apply(conn, m4)
+        await migrations.apply(conn, m5)
         await schema.init_schema(conn)
         await mat_matches(conn)
         assert [tuple(r) for r in await conn.fetch(
@@ -156,6 +158,140 @@ async def upgrade_0004(conn) -> None:
     finally:
         await tr.rollback()
     print("  ok  0004 refuses the boot and fills the stored effective tags from the view")
+
+
+BEFORE_0005 = """
+ALTER TABLE derived.effective_tags DROP COLUMN profile_id CASCADE;
+CREATE INDEX idx_effective_tags_tag
+    ON derived.effective_tags (tag, work_id) INCLUDE (category, confidence);
+ALTER TABLE hidden_tags DROP COLUMN profile_id CASCADE;
+ALTER TABLE hidden_tags ADD PRIMARY KEY (tag);
+ALTER TABLE concepts DROP COLUMN profile_id CASCADE;
+ALTER TABLE concepts
+    ADD CONSTRAINT concepts_kind_slug_key UNIQUE (kind, slug),
+    ADD CONSTRAINT concepts_parent_id_fkey FOREIGN KEY (parent_id)
+        REFERENCES concepts (id) ON DELETE RESTRICT;
+CREATE VIEW effective_tags AS
+SELECT m.*, h.tag IS NULL AS visible
+FROM derived.effective_tags m LEFT JOIN hidden_tags h ON h.tag = m.tag;
+DELETE FROM schema_migrations WHERE version = '0005';
+"""
+
+
+async def upgrade_0005(conn) -> None:
+    """A database from before 0005 is refused on boot; --apply gives its
+    concepts and hidden tags to the first profile and copies what another
+    profile's works use. Rolled back."""
+    m5 = next(m for m in migrations.MIGRATIONS if m.version == "0005")
+    tr = conn.transaction()
+    await tr.start()
+    try:
+        a = await conn.fetchval("SELECT min(id) FROM model_profiles WHERE maintained")
+        b = await conn.fetchval("INSERT INTO model_profiles (name, maintained) "
+                                "VALUES ('mig5-b', TRUE) RETURNING id")
+        await conn.execute(BEFORE_0005)
+        await conn.execute("INSERT INTO collections (name, root, profile_id) VALUES "
+                           "('mig5-a', '/mig5-a', $1), ('mig5-b', '/mig5-b', $2)", a, b)
+        works = []
+        for coll in ("mig5-a", "mig5-b"):
+            works.append(await conn.fetchval(
+                "INSERT INTO works (content_key) VALUES ($1) RETURNING id", coll))
+            await conn.execute("INSERT INTO work_paths (work_id, path, collection) "
+                               "VALUES ($1, $2, $3)", works[-1], f"/{coll}/w", coll)
+        w1, w2 = works
+        ids = {}
+        for kind, slug, zh, note, parent in (
+                ("series", "mig5-series", None, None, None),
+                ("artist", "mig5-both", "zh", "kept", None),
+                ("artist", "mig5-home", None, None, None),
+                ("character", "mig5-char", None, None, "mig5-series"),
+                ("character", "mig5-model", None, None, "mig5-series"),
+                ("language", "mig5-lang", None, None, None)):
+            ids[slug] = await conn.fetchval(
+                "INSERT INTO concepts (kind, slug, display_zh, note, parent_id) "
+                "VALUES ($1, $2, $3, $4, $5) RETURNING id", kind, slug, zh, note, ids.get(parent))
+        await conn.execute("INSERT INTO term_map (term, search_only, concept_id) VALUES "
+                           "('mig5-alias', TRUE, $1), ('mig5-name', FALSE, $1), "
+                           "('mig5-series-alias', FALSE, $2)", ids["mig5-both"], ids["mig5-series"])
+        for wid, field, slug, negated in (
+                (w1, "artist", "mig5-both", False), (w1, "artist", "mig5-home", False),
+                (w2, "artist", "mig5-both", False), (w2, "character", "mig5-char", True),
+                (w2, "language", "mig5-lang", False)):
+            await conn.execute("INSERT INTO work_claims (work_id, field, concept_id, negated, "
+                               "created_at) VALUES ($1, $2, $3, $4, '2020-01-01')",
+                               wid, field, ids[slug], negated)
+        await conn.execute("INSERT INTO derived.work_model_claims "
+                           "VALUES ($1, $2, 'character', $3)", b, w2, ids["mig5-model"])
+        await conn.execute("INSERT INTO hidden_tags (tag) VALUES ('mig5-hidden')")
+        await conn.execute("INSERT INTO derived.effective_tags VALUES "
+                           "($1, 'artist', 'mig5-both', 1, 1, 1), "
+                           "($1, 'artist', 'mig5-home', 1, 1, 1), "
+                           "($2, 'artist', 'mig5-both', 1, 1, 1)", w1, w2)
+        claims = ("SELECT id, work_id, field, negated, created_at FROM work_claims "
+                  "WHERE work_id = ANY($1::int[]) ORDER BY id")
+        before = await conn.fetch(claims, works)
+
+        blocked = {m.version: n for m, n in (await migrations.plan(conn)).blocked}
+        assert set(blocked) == {"0005"} and blocked["0005"] >= 9, blocked
+        try:
+            await migrations.check(conn)
+            raise AssertionError("0005 with rows at stake was let through")
+        except migrations.Behind as e:
+            assert "0005" in str(e)
+        await migrations.apply(conn, m5)
+
+        assert await conn.fetch(claims, works) == before
+        for slug, cid in ids.items():
+            assert await conn.fetchval("SELECT profile_id FROM concepts WHERE id = $1", cid) == (
+                None if slug == "mig5-lang" else a), slug
+        copies = {r["slug"]: r for r in await conn.fetch(
+            "SELECT * FROM concepts WHERE profile_id = $1", b)}
+        assert set(copies) == {"mig5-series", "mig5-both", "mig5-char", "mig5-model"}, copies
+        assert (copies["mig5-both"]["display_zh"], copies["mig5-both"]["note"]) == ("zh", "kept")
+        for slug in ("mig5-char", "mig5-model"):
+            assert copies[slug]["parent_id"] == copies["mig5-series"]["id"], slug
+        terms = ("SELECT term, search_only FROM term_map WHERE concept_id = $1 ORDER BY term")
+        for slug, n in (("mig5-both", 2), ("mig5-series", 1)):
+            copied = await conn.fetch(terms, copies[slug]["id"])
+            assert len(copied) == n and copied == await conn.fetch(terms, ids[slug]), slug
+        held = "SELECT concept_id FROM work_claims WHERE work_id = $1 ORDER BY id"
+        assert [r["concept_id"] for r in await conn.fetch(held, w1)] == [
+            ids["mig5-both"], ids["mig5-home"]]
+        assert [r["concept_id"] for r in await conn.fetch(held, w2)] == [
+            copies["mig5-both"]["id"], copies["mig5-char"]["id"], ids["mig5-lang"]]
+        assert await conn.fetchval("SELECT concept_id FROM derived.work_model_claims "
+                                   "WHERE work_id = $1", w2) == copies["mig5-model"]["id"]
+        assert await conn.fetchval("SELECT profile_id FROM hidden_tags "
+                                   "WHERE tag = 'mig5-hidden'") == a
+        assert {tuple(r) for r in await conn.fetch(
+            "SELECT work_id, profile_id FROM derived.effective_tags "
+            "WHERE work_id = ANY($1::int[])", works)} == {(w1, a), (w2, b)}
+
+        await schema.init_schema(conn)
+        await mat_matches(conn)
+        await conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        await mat_matches(conn)
+        kept = await conn.fetch("SELECT * FROM work_claims WHERE work_id = $1 ORDER BY id", w2)
+        await conn.execute("SELECT derive_works($1::int[])", works)
+        assert await conn.fetch("SELECT * FROM work_claims WHERE work_id = $1 ORDER BY id",
+                                w2) == kept
+        for sql in ("INSERT INTO concepts (kind, slug) VALUES ('artist', 'mig5-none')",
+                    f"INSERT INTO concepts (profile_id, kind, slug) VALUES ({a}, 'rating', 'mig5-own')",
+                    f"UPDATE concepts SET parent_id = {ids['mig5-series']} "
+                    f"WHERE id = {copies['mig5-char']['id']}",
+                    f"DELETE FROM model_profiles WHERE id = {b}"):
+            try:
+                async with conn.transaction():
+                    await conn.execute(sql)
+                raise AssertionError(f"accepted: {sql}")
+            except asyncpg.IntegrityConstraintViolationError:
+                pass
+        plan = await migrations.plan(conn)
+        assert not (plan.adopt or plan.free or plan.blocked or plan.drifted), plan
+    finally:
+        await tr.rollback()
+    print("  ok  0005 refuses the boot, gives the vocabulary to the first profile and "
+          "copies what another profile's works use, terms and parents included")
 
 
 async def main() -> None:
@@ -172,7 +308,8 @@ async def main() -> None:
         original = migrations.MIGRATIONS
         migrations.MIGRATIONS = (*original, PROBE)
         try:
-            await conn.execute("INSERT INTO concepts (kind, slug) VALUES ('character', 'probe')")
+            await conn.execute("INSERT INTO concepts (profile_id, kind, slug) SELECT min(id), "
+                               "'character', 'probe' FROM model_profiles WHERE maintained")
             assert {m.version: n for m, n in (await migrations.plan(conn)).blocked} == {"9999": 1}
             try:
                 await migrations.check(conn)
@@ -235,6 +372,7 @@ async def main() -> None:
 
         await upgrade_0003(conn)
         await upgrade_0004(conn)
+        await upgrade_0005(conn)
     finally:
         await conn.close()
     print("all migration checks passed")

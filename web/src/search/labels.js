@@ -1,4 +1,5 @@
 import { ref, reactive } from 'vue'
+import { withProfile } from '../api'
 
 export const SECTIONS = [
   { key: 'collection', label: '收藏庫', kind: 'multi' },
@@ -58,13 +59,18 @@ export function resetLabels() {
   tagTranslations.value = {}
 }
 
-export async function loadEnums() {
+let namesOf = ''
+export async function loadNames(profile) {
+  namesOf = profile
   await Promise.all(Object.keys(NAMES).map(async kind => {
     try {
-      const rows = await (await fetch(`/api/concepts?kind=${kind}`)).json()
-      if (Array.isArray(rows)) NAMES[kind] = Object.fromEntries(rows.filter(c => c.display).map(c => [c.slug, c.display]))
+      const rows = await (await fetch(withProfile(`/api/concepts?kind=${kind}`, profile))).json()
+      if (Array.isArray(rows) && namesOf === profile) NAMES[kind] = Object.fromEntries(rows.filter(c => c.display).map(c => [c.slug, c.display]))
     } catch {}
   }))
+}
+
+export async function loadEnums() {
   await Promise.all(Object.keys(FALLBACK_ENUMS).map(async kind => {
     try {
       const res = await fetch(`/api/concepts?kind=${kind}`)

@@ -9,6 +9,8 @@ from pydantic import BaseModel
 
 from polaris import state
 from polaris.catalog.api import _size
+from polaris.derivation.api import _profile
+from polaris.models import profiles
 from polaris.search import queries
 from polaris.search.engine import LEAD
 from polaris.search.near import groups as near_groups
@@ -75,27 +77,31 @@ class StatsResponse(BaseModel):
     top_series: dict[str, int]
 
 
-async def _resolve_series_display(series: str | None) -> str | None:
-    """Resolve series name to Chinese display name."""
+async def _resolve_series_display(profile: int | None,
+                                  series: str | None) -> str | None:
+    """Resolve a series name to its Chinese display name in this profile."""
     if not series or not state.entity_mgr:
         return series
-    if series in _series_display_cache:
-        return _series_display_cache[series]
-    entity = await state.entity_mgr.resolve_name(series, "series")
+    key = (profile, series)
+    if key in _series_display_cache:
+        return _series_display_cache[key]
+    entity = await state.entity_mgr.resolve_name(profile, series, "series")
     display = entity.get("display_zh") or series if entity else series
-    _series_display_cache[series] = display
+    _series_display_cache[key] = display
     return display
 
 
-async def _resolve_author_display(artist: str | None) -> str | None:
-    """Resolve author name to its Chinese display name."""
+async def _resolve_author_display(profile: int | None,
+                                  artist: str | None) -> str | None:
+    """Resolve an author name to its Chinese display name in this profile."""
     if not artist or not state.entity_mgr:
         return artist
-    if artist in _author_display_cache:
-        return _author_display_cache[artist]
-    entity = await state.entity_mgr.resolve_name(artist, "artist")
+    key = (profile, artist)
+    if key in _author_display_cache:
+        return _author_display_cache[key]
+    entity = await state.entity_mgr.resolve_name(profile, artist, "artist")
     display = entity.get("display_zh") or artist if entity else artist
-    _author_display_cache[artist] = display
+    _author_display_cache[key] = display
     return display
 
 
@@ -127,12 +133,21 @@ def _work_to_item(w, tag_limit: int | None = LIST_TAGS) -> WorkItem:
     )
 
 
-async def _work_to_item_resolved(w, tag_limit: int | None = LIST_TAGS) -> WorkItem:
-    """Convert with resolved display names (async)."""
+async def _work_to_item_resolved(w, profile: int | None,
+                                 tag_limit: int | None = LIST_TAGS) -> WorkItem:
+    """Convert with display names resolved in this profile (async)."""
     item = _work_to_item(w, tag_limit)
-    item.series_display = await _resolve_series_display(w.metadata.series)
-    item.artist_display = await _resolve_author_display(w.metadata.artist)
+    item.series_display = await _resolve_series_display(profile, w.metadata.series)
+    item.artist_display = await _resolve_author_display(profile, w.metadata.artist)
     return item
+
+
+async def _searched(profile: int | None) -> int | None:
+    """The profile a search covers: the one asked for, else the default."""
+    if profile is not None:
+        return profile
+    async with state.store.acquire() as conn:
+        return await profiles.profile_for(conn)
 
 
 def _collection(name: str) -> str | None:
@@ -163,11 +178,12 @@ async def search(
 ):
     """Tag-based search. Supports Chinese aliases and entity resolution."""
     await _sync_vocabulary()
+    profile = await _searched(profile)
     terms = q.strip().split()
 
     resolved_terms = []
     for term in terms:
-        entity = await state.entity_mgr.resolve_name(term)
+        entity = await state.entity_mgr.resolve_name(profile, term)
         if entity:
             resolved_terms.append(entity["canonical"])
         else:
@@ -179,7 +195,7 @@ async def search(
     )
     items = []
     for r in results:
-        item = await _work_to_item_resolved(r.work)
+        item = await _work_to_item_resolved(r.work, profile)
         items.append(SearchResultItem(work=item, score=r.score, matched_tags=r.matched_tags))
     return items
 
@@ -221,6 +237,7 @@ async def search_faceted(
     show what narrowing further would yield.
     """
     await _sync_vocabulary()
+    profile = await _searched(profile)
 
     def _split(raw: str) -> list[str]:
         """Split a term list, keeping multi-word terms intact.
@@ -241,7 +258,7 @@ async def search_faceted(
     terms = _split(q)
     resolved = []
     for term in terms:
-        entity = await state.entity_mgr.resolve_name(term)
+        entity = await state.entity_mgr.resolve_name(profile, term)
         resolved.append(entity["canonical"] if entity else term)
 
     payload = await state.engine.search_faceted(
@@ -271,7 +288,7 @@ async def search_faceted(
 
     items = []
     for r in payload["results"]:
-        item = await _work_to_item_resolved(r.work)
+        item = await _work_to_item_resolved(r.work, profile)
         items.append(SearchResultItem(
             work=item, score=r.score, matched_tags=r.matched_tags,
         ))
@@ -318,6 +335,7 @@ async def similar(
 ):
     """Find works with similar visual style, with filters and pagination."""
     await _sync_vocabulary()
+    profile = await _searched(profile)
     text, enums = _sim_filters(artist, series, title, rating, color_mode,
                                work_type, language)
     data = await state.engine.search_similar(
@@ -333,7 +351,7 @@ async def similar(
     )
     items = []
     for r in data["results"]:
-        item = await _work_to_item_resolved(r.work)
+        item = await _work_to_item_resolved(r.work, profile)
         items.append(SearchResultItem(work=item, score=r.score))
     if copies:
         await _attach_places(items)
@@ -361,6 +379,7 @@ async def hybrid(
 ):
     """Filter by tags, rank by similarity, with filters and pagination."""
     await _sync_vocabulary()
+    profile = await _searched(profile)
     terms = q.strip().split()
     text, enums = _sim_filters(artist, series, title, rating, color_mode,
                                work_type, language)
@@ -378,7 +397,7 @@ async def hybrid(
     )
     items = []
     for r in data["results"]:
-        item = await _work_to_item_resolved(r.work)
+        item = await _work_to_item_resolved(r.work, profile)
         items.append(SearchResultItem(work=item, score=r.score, matched_tags=r.matched_tags))
     if copies:
         await _attach_places(items)
@@ -395,16 +414,18 @@ async def get_work(path: str = Query(...)):
     await _sync_vocabulary()
     async with state.store.acquire() as conn:
         w = await queries.get_work(conn, path)
-    if not w:
-        return None
-    return await _work_to_item_resolved(w, tag_limit=None)
+        if not w:
+            return None
+        profile = await profiles.profile_for(conn, w.collection)
+    return await _work_to_item_resolved(w, profile, tag_limit=None)
 
 
 @router.get("/api/stats", response_model=StatsResponse)
-async def stats():
-    """Collection statistics."""
+async def stats(profile: int | None = None):
+    """Statistics over one profile's works."""
     async with state.store.acquire() as conn:
-        return await queries.stats(conn)
+        pid, _ = await _profile(conn, profile)
+        return await queries.stats(conn, pid)
 
 
 async def _places(paths: list[str],
