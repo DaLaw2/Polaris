@@ -10,7 +10,7 @@ import JobProgress from '../scan/JobProgress.vue'
 
 const poll = usePoll()
 const toast = useToast()
-const { stats, collections } = inject('library')
+const { collections } = inject('library')
 
 const TODO = [
   { key: 'failed_jobs', label: '失敗的工作', to: () => ({ path: '/admin/scan', query: { t: 'jobs', state: 'failed' } }) },
@@ -30,6 +30,7 @@ const jobs = computed(() => o.value?.jobs || [])
 watch(jobs, note, { immediate: true })
 
 const profiles = ref([])
+const totalWorks = computed(() => profiles.value.reduce((s, p) => s + Number(p.works), 0))
 onMounted(async () => {
   try { profiles.value = (await api('/api/model-profiles')).profiles } catch (e) { toast.bad(e) }
 })
@@ -39,7 +40,10 @@ onMounted(async () => {
   <dl class="stats ov-stats">
     <div class="stat">
       <dt>作品</dt>
-      <dd>{{ stats ? n(stats.total_works) : '—' }}</dd>
+      <dd>{{ profiles.length ? n(totalWorks) : '—' }}</dd>
+      <div v-for="p in profiles" :key="p.id" class="sub ov-prof">
+        <span>{{ p.name }}</span><span>{{ n(p.works) }}</span>
+      </div>
     </div>
     <div class="stat">
       <dt>收藏庫</dt>
