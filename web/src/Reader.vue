@@ -30,7 +30,10 @@ function remember(v) {
 
 const total = computed(() => info.value?.total || 0)
 const isVideo = computed(() => info.value?.kind === 'video')
+const BRIDGED = /\.(avi|wmv|ts)$/i
+const bridged = computed(() => isVideo.value && BRIDGED.test(props.path))
 const src = i => `/api/work/page?path=${encodeURIComponent(props.path)}&i=${i}`
+const bridgedSrc = computed(() => new URL(src(0), location.href).href)
 const thumb = i => `${src(i)}&w=200`
 
 const spread = computed(() => {
@@ -180,7 +183,9 @@ onMounted(async () => {
   window.addEventListener('keyup', onKeyUp)
   window.addEventListener('blur', stopGlide)
   try {
-    info.value = await api(`/api/work/pages?path=${encodeURIComponent(props.path)}`)
+    const got = await api(`/api/work/pages?path=${encodeURIComponent(props.path)}`)
+    if (got.kind === 'video' && BRIDGED.test(props.path)) await import('avbridge/player')
+    info.value = got
     if (!isVideo.value && last.value >= info.value.total) last.value = 0
   } catch (e) { err.value = e.message }
   await nextTick()
@@ -201,11 +206,18 @@ onUnmounted(() => {
 const VOLUME = 'polaris:volume'
 let audioCtx = null
 let gainNode = null
-function videoVolume(e) {
+function restoreVolume(el) {
   try {
     const v = JSON.parse(localStorage.getItem(VOLUME) || 'null')
-    if (v) Object.assign(e.target, { volume: v.volume, muted: v.muted })
+    if (v) Object.assign(el, { volume: v.volume, muted: v.muted })
   } catch {}
+}
+function bridgedReady() {
+  restoreVolume(video.value)
+  videoReady({ target: video.value })
+}
+function videoVolume(e) {
+  restoreVolume(e.target)
   const lufs = info.value?.loudness_lufs
   const ref = info.value?.median_lufs
   if (lufs != null && ref != null && lufs > -50 && !audioCtx) {
@@ -219,17 +231,17 @@ function videoVolume(e) {
     } catch {}
   }
 }
-function saveVolume(e) {
+function saveVolume() {
   try {
-    localStorage.setItem(VOLUME, JSON.stringify({ volume: e.target.volume, muted: e.target.muted }))
+    localStorage.setItem(VOLUME, JSON.stringify({ volume: video.value.volume, muted: video.value.muted }))
   } catch {}
 }
 function videoReady(e) {
   if (last.value >= e.target.duration - 5) last.value = 0
 }
 let saved = 0
-function videoTime(e) {
-  const t = Math.floor(e.target.currentTime)
+function videoTime() {
+  const t = Math.floor(video.value.currentTime)
   if (t !== saved) { saved = t; remember(t) }
 }
 </script>
@@ -270,7 +282,12 @@ function videoTime(e) {
 
     <p class="reader-err" v-if="err">{{ err }}</p>
 
-    <video v-if="isVideo" ref="video" class="reader-video" controls autoplay
+    <avbridge-player v-if="bridged" ref="video" class="reader-video" autoplay
+                     :src="bridgedSrc" @volumechange="saveVolume"
+                     @loadedmetadata="bridgedReady" @timeupdate="videoTime"
+                     @error="err = '網頁無法播放這個檔案，請改用「在桌面開啟」'"></avbridge-player>
+
+    <video v-else-if="isVideo" ref="video" class="reader-video" controls autoplay
            :src="src(0)" @loadstart="videoVolume" @volumechange="saveVolume"
            @loadedmetadata="videoReady" @timeupdate="videoTime"></video>
 
