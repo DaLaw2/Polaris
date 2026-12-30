@@ -27,7 +27,12 @@ const selected = computed(() => props.current ? Number(props.current) : fallback
       <span class="nav-dot"></span>
       {{ p.name }}
     </a>
-    <div class="nav-section nav-bottom">系統</div>
+    <RouterLink v-if="$route.path !== '/'" to="/" class="nav-item nav-bottom">搜尋</RouterLink>
+    <div :class="['nav-section', { 'nav-bottom': $route.path === '/' }]">活動</div>
+    <RouterLink to="/history" class="nav-item">紀錄</RouterLink>
+    <RouterLink to="/frequent" class="nav-item">常看</RouterLink>
+    <RouterLink to="/searches" class="nav-item">常見搜尋</RouterLink>
+    <div class="nav-section">系統</div>
     <RouterLink to="/admin" class="nav-item">管理</RouterLink>
   </nav>
 </template>

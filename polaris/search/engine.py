@@ -574,6 +574,7 @@ class SearchEngine:
                     "oldest": "w.id ASC",
                     "title": "COALESCE(w.title, w.folder_name) ASC",
                     "pages": "w.total_images DESC",
+                    "user_rating": "w.user_rating DESC NULLS LAST",
                 }.get(sort, "w.id DESC") + self.PAGING_TIEBREAK
 
                 rows = await conn.fetch(f"""

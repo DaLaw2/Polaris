@@ -275,6 +275,12 @@ async function search(resetPage = false, withFacets = true) {
     results.value = data.results
     total.value = data.total
     if (withFacets) facets.value = data.facets || {}
+    if (resetPage) {
+      const terms = [...f.tags, ...f.notTags.map(t => '-' + t),
+        f.artist ? `artist:${f.artist}` : '', f.series ? `series:${f.series}` : '',
+        f.title ? `title:${f.title}` : ''].filter(Boolean).join(' ')
+      if (terms) api('/api/search/record', { method: 'POST', body: { terms } }).catch(() => {})
+    }
   } catch (e) {
     if (mine === seq && e.name !== 'AbortError') error.value = `查詢失敗: ${e.message}`
   } finally {
@@ -591,6 +597,7 @@ onMounted(async () => {
           <option value="oldest">最早索引</option>
           <option value="title">標題</option>
           <option value="pages">頁數</option>
+          <option value="user_rating">評分</option>
         </select>
         <button v-if="view === 'works' && !similarRef" class="btn primary" :disabled="!total"
                 title="從目前的結果中隨機挑一部" @click="pickRandom">隨機</button>

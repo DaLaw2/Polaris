@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from './api'
+import StarRating from './search/StarRating.vue'
 
 const props = defineProps({
   path: { type: String, required: true },
@@ -158,6 +159,14 @@ function resume() {
   last.value = 0
 }
 
+const rating = ref(null)
+
+async function setRating(v) {
+  rating.value = v
+  try { await api(`/api/work/rating?path=${encodeURIComponent(props.path)}`, { method: 'PUT', body: { rating: v } }) }
+  catch {}
+}
+
 const openHere = () => api('/api/open', { method: 'POST', body: { path: props.path } })
   .catch(e => { err.value = e.message })
 
@@ -182,6 +191,8 @@ onMounted(async () => {
   window.addEventListener('keydown', onKey)
   window.addEventListener('keyup', onKeyUp)
   window.addEventListener('blur', stopGlide)
+  api(`/api/work/view?path=${encodeURIComponent(props.path)}`, { method: 'POST' }).catch(() => {})
+  api(`/api/work?path=${encodeURIComponent(props.path)}`).then(w => { rating.value = w.user_rating ?? null }).catch(() => {})
   try {
     const got = await api(`/api/work/pages?path=${encodeURIComponent(props.path)}`)
     if (got.kind === 'video' && BRIDGED.test(props.path)) await import('avbridge/player')
@@ -251,6 +262,7 @@ function videoTime() {
     <header class="reader-bar" v-show="bars">
       <button class="reader-x" @click="emit('close')" title="關閉（Esc）">✕</button>
       <span class="reader-title">{{ title || info?.name }}</span>
+      <StarRating :model-value="rating" @update:model-value="setRating" size="1rem" />
 
       <template v-if="!isVideo && total">
         <span class="reader-count">{{ page + 1 }} / {{ total }}</span>

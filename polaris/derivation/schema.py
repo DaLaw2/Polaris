@@ -207,7 +207,8 @@ LEFT JOIN LATERAL (
 CREATE OR REPLACE VIEW works_effective AS
 SELECT w.id, s.folder_path, s.folder_name, s.collection, s.analyzed_at,
        s.title, s.artist, s.series, s.language, s.rating, s.color_mode,
-       s.work_type, s.total_images, s.has_video, s.duration_s
+       s.work_type, s.total_images, s.has_video, s.duration_s,
+       w.user_rating
 FROM works w
 LEFT JOIN work_search s ON s.id = w.id;
 """

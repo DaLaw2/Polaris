@@ -53,6 +53,7 @@ class WorkItem(BaseModel):
     total_images: int = 0
     has_video: bool = False
     duration_s: float | None = None
+    user_rating: float | None = None
     general_tags: dict[str, float] = {}
     character_tags: dict[str, float] = {}
     copyright_tags: dict[str, float] = {}
@@ -127,6 +128,7 @@ def _work_to_item(w, tag_limit: int | None = LIST_TAGS) -> WorkItem:
         total_images=getattr(w, 'total_images', 0),
         has_video=getattr(w, 'has_video', False),
         duration_s=getattr(w, 'duration_s', None),
+        user_rating=getattr(w, 'user_rating', None),
         general_tags=visible_tags,
         character_tags=w.character_tags,
         copyright_tags=getattr(w, 'copyright_tags', {}),

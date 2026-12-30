@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS works (
 
     title TEXT,
 
+    user_rating NUMERIC(2,1) CHECK (user_rating >= 0 AND user_rating <= 5),
+
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 """
@@ -53,4 +55,20 @@ CREATE TABLE IF NOT EXISTS work_copies (
                ON UPDATE CASCADE ON DELETE RESTRICT
 );
 CREATE INDEX IF NOT EXISTS idx_work_copies_work ON work_copies (work_id);
+
+CREATE TABLE IF NOT EXISTS work_views (
+    id         BIGSERIAL PRIMARY KEY,
+    work_id    INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    viewed_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_work_views_work ON work_views (work_id);
+CREATE INDEX IF NOT EXISTS idx_work_views_time ON work_views (viewed_at DESC);
+
+CREATE TABLE IF NOT EXISTS search_history (
+    id          BIGSERIAL PRIMARY KEY,
+    terms       TEXT NOT NULL,
+    searched_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_search_history_time
+    ON search_history (searched_at DESC);
 """

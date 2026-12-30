@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from polaris import config, state
 from polaris.catalog import api as catalog_api
 from polaris.derivation import api as derivation_api
+from polaris import engagement as engagement_api
 from polaris.jobs import api as jobs_api
 from polaris.jobs import worker
 from polaris.models import api as models_api
@@ -54,3 +55,4 @@ app.include_router(jobs_api.router)
 app.include_router(derivation_api.router)
 app.include_router(models_api.router)
 app.include_router(observation_api.router)
+app.include_router(engagement_api.router)

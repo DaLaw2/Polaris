@@ -1,6 +1,8 @@
 <script setup>
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
+import { api } from '../api'
 import { enums, VALUE_LABELS, enumLabel, tr, coverUrl, displaySeries, colorClass, ratingClass } from './labels'
+import StarRating from './StarRating.vue'
 
 const props = defineProps({ work: Object, openError: String })
 const emit = defineEmits(['close', 'filter', 'read', 'find-similar', 'open-desktop', 'reloaded'])
@@ -110,6 +112,18 @@ function startEdit(name, current) {
 function isTagRemoved(tag, category = 'general') {
   return !!negation(tag, category)
 }
+
+const userRating = ref(null)
+watch(() => props.work?.user_rating, v => { userRating.value = v ?? null })
+
+async function setUserRating(v) {
+  if (!props.work) return
+  userRating.value = v
+  try {
+    await api(`/api/work/rating?path=${encodeURIComponent(props.work.folder_path)}`, { method: 'PUT', body: { rating: v } })
+    if (props.work) props.work.user_rating = v
+  } catch {}
+}
 </script>
 
 <template>
@@ -121,6 +135,11 @@ function isTagRemoved(tag, category = 'general') {
     </div>
     <div class="drawer-body">
       <img class="drawer-cover" :src="coverUrl(work, 960)" />
+
+      <div class="row">
+        <b>評分</b>
+        <StarRating :model-value="userRating" @update:model-value="setUserRating" size="1.1rem" />
+      </div>
 
       <div class="row" v-if="work.artist">
         <b>作者</b>

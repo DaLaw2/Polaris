@@ -48,6 +48,7 @@ class WorkAnalysis:
     total_images: int = 0
     has_video: bool = False
     duration_s: float | None = None
+    user_rating: float | None = None
 
     analyzed_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 

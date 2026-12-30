@@ -157,5 +157,7 @@ def row_to_work(row, tags) -> WorkAnalysis:
         has_video=bool(get("has_video")),
         duration_s=(float(get("duration_s"))
                     if get("duration_s") is not None else None),
+        user_rating=(float(get("user_rating"))
+                     if get("user_rating") is not None else None),
         analyzed_at=str(row["analyzed_at"]) if row["analyzed_at"] else "",
     )

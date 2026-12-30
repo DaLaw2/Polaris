@@ -267,6 +267,41 @@ CREATE INDEX idx_effective_tags_tag
 ANALYZE derived.effective_tags;
 """,
     ),
+    Migration(
+        version="0006",
+        note="User rating on works, and a view-history table for browsing "
+             "analytics.",
+        settled="SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'works' "
+                "AND column_name = 'user_rating')",
+        counts="SELECT 0",
+        sql="""
+ALTER TABLE works ADD COLUMN IF NOT EXISTS
+    user_rating NUMERIC(2,1) CHECK (user_rating >= 0 AND user_rating <= 5);
+CREATE TABLE IF NOT EXISTS work_views (
+    id         BIGSERIAL PRIMARY KEY,
+    work_id    INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    viewed_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_work_views_work ON work_views (work_id);
+CREATE INDEX IF NOT EXISTS idx_work_views_time ON work_views (viewed_at DESC);
+""",
+    ),
+    Migration(
+        version="0007",
+        note="Search history table for tracking frequent queries.",
+        settled="SELECT to_regclass('public.search_history') IS NOT NULL",
+        counts="SELECT 0",
+        sql="""
+CREATE TABLE IF NOT EXISTS search_history (
+    id          BIGSERIAL PRIMARY KEY,
+    terms       TEXT NOT NULL,
+    searched_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_search_history_time
+    ON search_history (searched_at DESC);
+""",
+    ),
 )
 
 

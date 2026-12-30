@@ -1,6 +1,9 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
 import Shell from './admin/Shell.vue'
+import FrequentView from './views/FrequentView.vue'
+import HistoryView from './views/HistoryView.vue'
+import SearchesView from './views/SearchesView.vue'
 import ModelsView from './views/ModelsView.vue'
 import OverviewView from './views/OverviewView.vue'
 import ScanView from './views/ScanView.vue'
@@ -28,6 +31,9 @@ export default createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/', name: 'search', component: SearchView },
+    { path: '/history', name: 'history', component: HistoryView },
+    { path: '/frequent', name: 'frequent', component: FrequentView },
+    { path: '/searches', name: 'searches', component: SearchesView },
     {
       path: '/admin',
       component: Shell,
