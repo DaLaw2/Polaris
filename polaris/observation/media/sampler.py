@@ -11,6 +11,8 @@ import math
 from collections.abc import Iterator
 from pathlib import Path
 
+from natsort import os_sorted
+
 import numpy as np
 from PIL import Image
 
@@ -109,17 +111,13 @@ def content_key(folder: Path) -> str | None:
 
 
 def collect_images(folder: Path) -> list[Path]:
-    """Collect all images from a folder and one level of subdirectories.
-
-    Returns sorted list of image paths.
-    """
     all_images = []
     try:
-        for f in sorted(folder.iterdir()):
+        for f in os_sorted(folder.iterdir()):
             if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS:
                 all_images.append(f)
             elif f.is_dir():
-                for sf in sorted(f.iterdir()):
+                for sf in os_sorted(f.iterdir()):
                     if sf.is_file() and sf.suffix.lower() in IMAGE_EXTENSIONS:
                         all_images.append(sf)
     except PermissionError:
